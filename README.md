@@ -35,9 +35,7 @@ free tiers for a group of friends.
 | Mobile apps, notifications | ✓ | ✓ | Web only |
 | Self-hosted, your data, open source | | | ✓ |
 | MCP server for AI assistants | | | ✓ |
-| Price | Free | Paid | Free |
-
-Splitwise columns as of late 2026; check their site for current details.
+| Price | Free | $4.99/month | Free |
 
 ## Set up
 
