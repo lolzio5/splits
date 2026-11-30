@@ -1,0 +1,16 @@
+{
+  "name": "splits",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm run build && wrangler dev --local --host localhost --local-upstream localhost:8787",
+    "db:migrate:local": "wrangler d1 migrations apply splits --local",
+    "db:migrate": "wrangler d1 migrations apply splits --remote",
+    "deploy": "npm run build && wrangler deploy",
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.151.3"
+  }
+}

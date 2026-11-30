@@ -1,0 +1,43 @@
+// Cloudflare Workers config: copy this file to wrangler.jsonc and fill in the
+// values marked CHANGE (see README, "Run your own"). wrangler.jsonc isn't
+// committed, so your domain, emails and ids stay out of the repo.
+//
+// The app is static files built from public/ into dist/ (scripts/build.mjs)
+// plus src/worker.js for /api/* and the page. Cloudflare Access sits in front
+// of your domain; the Worker re-checks its token and the app's own list of
+// logins on every request.
+{
+  "name": "splits",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  // CHANGE: the (sub)domain to serve the app on, in a zone on your account.
+  "routes": [{ "pattern": "splits.example.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/"],
+    "not_found_handling": "single-page-application"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "splits",
+            "database_id": "CHANGE: printed by npx wrangler d1 create splits",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // CHANGE: OWNERS (comma-separated emails that manage logins), your Access
+  // team domain and AUD. CF_ACCOUNT_ID, ACCESS_POLICY_ID (and ACCESS_APP_ID
+  // for an older app-specific policy) are only for keeping the Access policy in
+  // step with the app: optional, see README. CF_API_TOKEN is a secret.
+  "vars": {
+    "OWNERS": "you@example.com",
+    "ACCESS_TEAM_DOMAIN": "yourteam.cloudflareaccess.com",
+    "ACCESS_AUD": "CHANGE: the Access application's Audience (AUD) tag",
+    "CF_ACCOUNT_ID": "",
+    "ACCESS_APP_ID": "",
+    "ACCESS_POLICY_ID": ""
+  }
+}
