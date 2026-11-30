@@ -100,7 +100,7 @@ export async function loginFor(env, rawEmail) {
   const email = String(rawEmail).trim().toLowerCase();
   const owner = owners(env).includes(email);
   const db = env.DB;
-  let login = await db.prepare('SELECT l.email, l.person_id, p.name FROM logins l LEFT JOIN people p ON p.id = l.person_id WHERE l.email = ?').bind(email).first();
+  let login = await db.prepare('SELECT l.email, l.person_id, p.name, l.home_currency FROM logins l LEFT JOIN people p ON p.id = l.person_id WHERE l.email = ?').bind(email).first();
   if (!login && !owner) return null;
   if (!login) {
     await db.prepare('INSERT OR IGNORE INTO logins (email, added_by) VALUES (?, ?)').bind(email, 'owner').run();
@@ -111,5 +111,5 @@ export async function loginFor(env, rawEmail) {
     await db.prepare('UPDATE logins SET person_id = ? WHERE email = ?').bind(p.id, email).run();
     login = { email, person_id: p.id, name: p.name };
   }
-  return { email, person_id: login.person_id, name: login.name, owner };
+  return { email, person_id: login.person_id, name: login.name, owner, home_currency: login.home_currency || 'GBP' };
 }

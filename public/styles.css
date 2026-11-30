@@ -142,3 +142,20 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .75rem; }
 .snippet { margin: .5rem 0; }
 .snippet-head { display: flex; justify-content: space-between; align-items: center; }
 .snippet pre { margin: .2rem 0 0; padding: .5rem .6rem; background: var(--surface-2); border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: .8rem; }
+a.button { display: inline-block; text-decoration: none; color: inherit; background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px; padding: .4rem .6rem; }
+.item-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: .35rem 0; border-bottom: 1px solid var(--border); }
+.item-row input[type=text] { width: auto; }
+.chips { display: inline-flex; flex-wrap: wrap; gap: .25rem; }
+.chip { display: inline-flex; gap: .2rem; align-items: center; font-size: .8rem; background: var(--surface-2); border-radius: 999px; padding: .1rem .5rem; }
+.grid.charts { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); margin: 0; }
+.chart h3 { font-size: .9rem; margin: .25rem 0 .5rem; color: var(--muted); }
+.chart-row { display: grid; grid-template-columns: 7rem 1fr auto; gap: .5rem; align-items: center; padding: .2rem 0; }
+.chart-label { font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chart-bar { position: relative; height: 10px; background: var(--surface-2); border-radius: 5px; overflow: hidden; }
+.chart-bar > span { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; }
+.bar-all { background: var(--accent-soft); }
+.bar-mine { background: var(--accent); }
+.chart-legend { display: flex; gap: .4rem; align-items: center; margin-bottom: .5rem; }
+.swatch { display: inline-block; width: .8rem; height: .8rem; border-radius: 3px; }
+.swatch.all { background: var(--accent-soft); } .swatch.mine { background: var(--accent); margin-left: .6rem; }
+@media (max-width: 560px) { .chart-row { grid-template-columns: 5rem 1fr; } .chart-row .num { grid-column: 1 / -1; text-align: left; } }

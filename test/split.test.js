@@ -75,3 +75,14 @@ test('simplify settles everyone in at most n-1 payments', () => {
   const after = balances([...trip, ...pay.map((p) => ({ payers: [[p.from, p.amount]], shares: [[p.to, p.amount]] }))]);
   assert.ok([...after.values()].every((v) => v === 0));
 });
+
+test('itemised bills: items shared by who had them, extras in proportion', async () => {
+  const { itemized } = await import('../public/split.js');
+  // pizza 12 (A, B), salad 8 (C), wine 20 (all), service 4 on top of 40
+  const m = itemized(4400, [{ cents: 1200, people: [1, 2] }, { cents: 800, people: [3] }, { cents: 2000, people: [1, 2, 3] }]);
+  assert.equal([...m.values()].reduce((a, b) => a + b, 0), 4400);
+  // A had 6 + 6.67, B 6 + 6.67, C 8 + 6.66; the 4 service splits 1.27 : 1.27 : 1.46
+  assert.deepEqual(Object.fromEntries(m), { 1: 1394, 2: 1394, 3: 1612 });
+  assert.throws(() => itemized(1000, [{ cents: 1200, people: [1] }]), /more than the total/);
+  assert.throws(() => itemized(1000, [{ cents: 500, people: [] }]), /who had item 1/);
+});

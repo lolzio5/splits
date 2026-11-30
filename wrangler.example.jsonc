@@ -28,6 +28,13 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Receipts (photos and PDFs) are kept in R2 (free up to 10 GB); scanning
+  // them uses Workers AI (free daily allowance). Both optional.
+  "r2_buckets": [{ "binding": "RECEIPTS", "bucket_name": "splits-receipts" }],
+  "ai": { "binding": "AI" },
+  // Recurring expenses are added by a daily scheduled run.
+  "triggers": { "crons": ["0 6 * * *"] },
+
   // CHANGE: OWNERS (comma-separated emails that manage logins), your Access
   // team domain and AUD. CF_ACCOUNT_ID, ACCESS_POLICY_ID (and ACCESS_APP_ID
   // for an older app-specific policy) are only for keeping the Access policy in

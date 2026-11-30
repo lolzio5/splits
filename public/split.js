@@ -134,3 +134,21 @@ export function simplify(net) {
   }
   return out;
 }
+
+// An itemised bill: each item is shared equally by the people who had it,
+// and whatever the total adds on top of the items (tax, tip, service) is
+// shared in proportion to what each person had. items: [{ cents, people }].
+export function itemized(total, items) {
+  if (!Number.isInteger(total) || total <= 0) throw new Error('the amount must be more than zero');
+  if (!items.length) throw new Error('add the items');
+  const own = new Map();
+  for (const [i, it] of items.entries()) {
+    if (!Number.isInteger(it.cents) || it.cents <= 0) throw new Error(`item ${i + 1} needs a price`);
+    if (!it.people?.length) throw new Error(`choose who had item ${i + 1}`);
+    for (const [id, c] of proportional(it.cents, it.people.map((p) => [p, 1]))) own.set(id, (own.get(id) || 0) + c);
+  }
+  const sum = items.reduce((s, it) => s + it.cents, 0);
+  if (sum > total) throw new Error(`the items add up to ${fmt(sum)}, more than the total ${fmt(total)}`);
+  const extra = proportional(total - sum, [...own]);
+  return new Map([...own].map(([id, c]) => [id, c + (extra.get(id) || 0)]));
+}

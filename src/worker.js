@@ -3,11 +3,11 @@
 
 import { identify, owners } from './auth.js';
 import { accessConfigured, syncAccess } from './access.js';
-import { CURRENCIES } from './fx.js';
+import { CURRENCIES, rate } from './fx.js';
 import { handleMcp } from './mcp.js';
 import { hashKey, newKey } from './keys.js';
 import {
-  EMAIL_RE, HttpError, allPeople, check, createExpense, deleteExpense, expensesOf, groupFor, log, loginEmails, members, myGroups, restoreExpense, settle, text, updateExpense,
+  EMAIL_RE, HttpError, convertGroup, runRecurring, allPeople, check, createExpense, deleteExpense, expenseFor, expensesOf, groupFor, log, loginEmails, members, myGroups, restoreExpense, settle, text, updateExpense,
 } from './core.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
@@ -93,7 +93,39 @@ route('POST', '/api/logins/sync', async ({ db, env, me }) => {
 
 // Everything on the home page: each of my groups with my balance in it,
 // and what I owe or am owed person by person.
-route('GET', '/api/home', async ({ db, me }) => json({ groups: await myGroups(db, me) }));
+route('GET', '/api/home', async ({ db, me }) => {
+  const groups = await myGroups(db, me);
+  // Everything in my home currency, at today's rate (an estimate; each
+  // group keeps its own currency).
+  const home = me.home_currency;
+  const today = new Date().toISOString().slice(0, 10);
+  const totals = { currency: home, owed: 0, owe: 0, approx: false };
+  for (const g of groups) {
+    let r = 1;
+    if (g.currency !== home) {
+      try {
+        r = await rate(db, g.currency, home, today);
+        totals.approx = true;
+      } catch {
+        r = null;
+      }
+    }
+    g.rate_to_home = r;
+    if (r == null) continue;
+    for (const d of g.debts) {
+      if (d.to === me.person_id) totals.owed += Math.round(d.amount * r);
+      if (d.from === me.person_id) totals.owe += Math.round(d.amount * r);
+    }
+  }
+  return json({ groups, totals });
+});
+
+route('PUT', '/api/me', async ({ db, request, me }) => {
+  const b = await body(request);
+  check(CURRENCIES.includes(b.home_currency), 'unsupported currency');
+  await db.prepare('UPDATE logins SET home_currency = ? WHERE email = ?').bind(b.home_currency, me.email).run();
+  return json({ ok: true });
+});
 
 route('POST', '/api/groups', async ({ db, request, me }) => {
   const b = await body(request);
@@ -143,13 +175,17 @@ route('PUT', '/api/groups/:id', async ({ db, request, me, params }) => {
   check(name, 'name the group');
   const currency = b.currency ?? g.currency;
   check(CURRENCIES.includes(currency), 'unsupported currency');
-  if (currency !== g.currency) {
-    const n = await db.prepare('SELECT COUNT(*) AS n FROM expenses WHERE group_id = ? AND deleted_at IS NULL').bind(g.id).first();
-    check(!n.n, 'the currency can only change before any expenses are added');
+  let defaultSplit = g.default_split;
+  if ('default_split' in b) {
+    const d = b.default_split;
+    check(d == null || (['equal', 'exact', 'percent', 'shares'].includes(d.method) && (d.method === 'equal' ? Array.isArray(d.people) : d.values && typeof d.values === 'object')), 'bad default split');
+    defaultSplit = d == null ? null : JSON.stringify(d);
   }
-  await db.prepare('UPDATE groups SET name = ?, currency = ?, simplify = ?, archived = ? WHERE id = ?')
-    .bind(name, currency, 'simplify' in b ? (b.simplify ? 1 : 0) : g.simplify, 'archived' in b ? (b.archived ? 1 : 0) : g.archived, g.id).run();
-  return json({ ok: true });
+  await db.prepare('UPDATE groups SET name = ?, simplify = ?, archived = ?, default_split = ? WHERE id = ?')
+    .bind(name, 'simplify' in b ? (b.simplify ? 1 : 0) : g.simplify, 'archived' in b ? (b.archived ? 1 : 0) : g.archived, defaultSplit, g.id).run();
+  // A new currency converts every expense at the rate of its own date.
+  const converted = currency !== g.currency ? await convertGroup(db, me, g, currency) : 0;
+  return json({ ok: true, converted });
 });
 
 route('DELETE', '/api/groups/:id', async ({ db, me, params }) => {
@@ -212,6 +248,198 @@ route('DELETE', '/api/expenses/:id', async ({ db, me, params }) => {
 route('POST', '/api/expenses/:id/restore', async ({ db, me, params }) => {
   await restoreExpense(db, me, params[0]);
   return json({ ok: true });
+});
+
+// ---------- export, search, stats ----------
+
+const csvCell = (v) => {
+  const s = v == null ? '' : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+const download = (body, type, name) => new Response(body, { headers: { 'content-type': type, 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'no-store' } });
+const safeName = (s) => s.replace(/[^\w.-]+/g, '-').replace(/^-|-$/g, '') || 'group';
+
+// A group as CSV in Splitwise's export format (each person's net per
+// expense, then the total balance), so it opens anywhere and Splitwise can
+// read it back.
+route('GET', '/api/groups/:id/export.csv', async ({ db, me, params }) => {
+  const g = await groupFor(db, me, params[0]);
+  const mem = await members(db, g.id);
+  const ex = (await expensesOf(db, g.id)).sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.id - y.id));
+  const lines = [['Date', 'Description', 'Category', 'Cost', 'Currency', ...mem.map((m) => m.name)].map(csvCell).join(','), ''];
+  const total = Object.fromEntries(mem.map((m) => [m.id, 0]));
+  for (const e of ex) {
+    const net = Object.fromEntries(mem.map((m) => [m.id, 0]));
+    for (const [id, c] of e.payers) net[id] = (net[id] || 0) + c;
+    for (const [id, c] of e.shares) net[id] = (net[id] || 0) - c;
+    for (const m of mem) total[m.id] += net[m.id];
+    lines.push([e.date, e.is_payment ? 'Payment' : e.description, e.is_payment ? 'Payment' : e.category || 'General', (e.amount_cents / 100).toFixed(2), g.currency, ...mem.map((m) => (net[m.id] / 100).toFixed(2))].map(csvCell).join(','));
+  }
+  lines.push('', [new Date().toISOString().slice(0, 10), 'Total balance', ' ', ' ', g.currency, ...mem.map((m) => (total[m.id] / 100).toFixed(2))].map(csvCell).join(','));
+  return download(`${lines.join('\n')}\n`, 'text/csv; charset=utf-8', `${safeName(g.name)}_${new Date().toISOString().slice(0, 10)}.csv`);
+});
+
+// Everything I can see, as JSON: a full backup of my groups.
+route('GET', '/api/export.json', async ({ db, me }) => {
+  const out = { app: 'splits', exported_at: new Date().toISOString(), me: { email: me.email, name: me.name }, groups: [] };
+  for (const g0 of await myGroups(db, me)) {
+    const g = await groupFor(db, me, g0.id);
+    const mem = await members(db, g.id);
+    const names = Object.fromEntries(mem.map((m) => [m.id, m.name]));
+    const ex = await expensesOf(db, g.id);
+    out.groups.push({
+      name: g.name, currency: g.currency, members: mem.map((m) => m.name),
+      balances: Object.fromEntries(Object.entries(settle(g, ex).balances).map(([id, c]) => [names[id], c / 100])),
+      expenses: ex.map((e) => ({
+        date: e.date, description: e.description, category: e.category, amount: e.amount_cents / 100, payment: !!e.is_payment,
+        original: e.currency ? { amount: e.original_cents / 100, currency: e.currency } : undefined,
+        split: e.split, paid: Object.fromEntries(e.payers.map(([id, c]) => [names[id], c / 100])), shares: Object.fromEntries(e.shares.map(([id, c]) => [names[id], c / 100])),
+        items: e.items ? JSON.parse(e.items) : undefined, notes: e.notes || undefined, repeat: e.repeat || undefined, created_by: e.created_by,
+      })),
+    });
+  }
+  return download(JSON.stringify(out, null, 2), 'application/json', `splits_${new Date().toISOString().slice(0, 10)}.json`);
+});
+
+// Search across all my groups.
+route('GET', '/api/search', async ({ db, me, url }) => {
+  const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+  const from = url.searchParams.get('from');
+  const to = url.searchParams.get('to');
+  const category = url.searchParams.get('category');
+  const results = [];
+  for (const g of await myGroups(db, me)) {
+    const mem = await members(db, g.id);
+    const names = Object.fromEntries(mem.map((m) => [m.id, m.name]));
+    for (const e of await expensesOf(db, g.id)) {
+      if (q && ![e.description, e.notes, e.category, ...e.payers.map(([id]) => names[id]), ...e.shares.map(([id]) => names[id])].some((t) => String(t || '').toLowerCase().includes(q))) continue;
+      if (from && e.date < from) continue;
+      if (to && e.date > to) continue;
+      if (category && e.category !== category) continue;
+      const mine = (Object.fromEntries(e.payers)[me.person_id] || 0) - (Object.fromEntries(e.shares)[me.person_id] || 0);
+      results.push({ id: e.id, group_id: g.id, group: g.name, currency: g.currency, date: e.date, description: e.is_payment ? 'Payment' : e.description, category: e.category, amount_cents: e.amount_cents, is_payment: e.is_payment, mine });
+    }
+  }
+  results.sort((x, y) => (x.date < y.date ? 1 : x.date > y.date ? -1 : y.id - x.id));
+  return json({ results: results.slice(0, 300), total: results.length });
+});
+
+// Spending in a group by category and by month (payments left out), for
+// everyone and for me.
+route('GET', '/api/groups/:id/stats', async ({ db, me, params }) => {
+  const g = await groupFor(db, me, params[0]);
+  const ex = (await expensesOf(db, g.id)).filter((e) => !e.is_payment);
+  const cat = {};
+  const month = {};
+  for (const e of ex) {
+    const k = e.category || 'General';
+    const m = e.date.slice(0, 7);
+    const mine = Object.fromEntries(e.shares)[me.person_id] || 0;
+    cat[k] = cat[k] || { total: 0, mine: 0 };
+    month[m] = month[m] || { total: 0, mine: 0 };
+    cat[k].total += e.amount_cents;
+    cat[k].mine += mine;
+    month[m].total += e.amount_cents;
+    month[m].mine += mine;
+  }
+  return json({
+    currency: g.currency,
+    categories: Object.entries(cat).map(([name, v]) => ({ name, ...v })).sort((x, y) => y.total - x.total),
+    months: Object.entries(month).map(([name, v]) => ({ name, ...v })).sort((x, y) => (x.name < y.name ? -1 : 1)),
+  });
+});
+
+// ---------- receipts ----------
+
+const RECEIPT_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/gif', 'application/pdf'];
+const MAX_RECEIPT = 10 * 1024 * 1024;
+
+async function receiptBody(request) {
+  const type = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  check(RECEIPT_TYPES.includes(type), 'receipts can be photos (JPEG, PNG, WebP, HEIC) or PDFs');
+  const buf = await request.arrayBuffer();
+  check(buf.byteLength > 0 && buf.byteLength <= MAX_RECEIPT, 'receipts can be up to 10 MB');
+  return { type, buf };
+}
+
+route('PUT', '/api/expenses/:id/receipt', async ({ db, env, request, me, params }) => {
+  check(env.RECEIPTS, 'receipts aren’t set up (no R2 bucket bound)', 501);
+  const { e, g } = await expenseFor(db, me, params[0]);
+  const { type, buf } = await receiptBody(request);
+  const key = `g${g.id}/e${e.id}/${crypto.randomUUID()}`;
+  await env.RECEIPTS.put(key, buf, { httpMetadata: { contentType: type } });
+  if (e.receipt_key) await env.RECEIPTS.delete(e.receipt_key);
+  await db.prepare('UPDATE expenses SET receipt_key = ?, receipt_type = ? WHERE id = ?').bind(key, type, e.id).run();
+  await log(db, g.id, e.id, me.name, 'receipt', `added a receipt to “${e.description}”`);
+  return json({ ok: true });
+});
+
+route('GET', '/api/expenses/:id/receipt', async ({ db, env, me, params }) => {
+  const { e } = await expenseFor(db, me, params[0]);
+  check(e.receipt_key && env.RECEIPTS, 'no receipt', 404);
+  const obj = await env.RECEIPTS.get(e.receipt_key);
+  check(obj, 'no receipt', 404);
+  return new Response(obj.body, { headers: { 'content-type': e.receipt_type || 'application/octet-stream', 'cache-control': 'private, no-store', 'content-disposition': 'inline' } });
+});
+
+route('DELETE', '/api/expenses/:id/receipt', async ({ db, env, me, params }) => {
+  const { e } = await expenseFor(db, me, params[0]);
+  if (e.receipt_key && env.RECEIPTS) await env.RECEIPTS.delete(e.receipt_key);
+  await db.prepare('UPDATE expenses SET receipt_key = NULL, receipt_type = NULL WHERE id = ?').bind(e.id).run();
+  return json({ ok: true });
+});
+
+// Reads a receipt photo with Workers AI (a vision model, free daily
+// allowance) into a draft expense: description, total, currency, date and
+// items. Nothing is saved; the app fills the form with it.
+const SCAN_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
+route('POST', '/api/scan', async ({ env, request }) => {
+  check(env.AI, 'receipt scanning isn’t set up (no Workers AI binding)', 501);
+  const { type, buf } = await receiptBody(request);
+  check(type.startsWith('image/') && type !== 'image/heic', 'scan a JPEG, PNG or WebP photo');
+  const prompt = `Read this receipt. Answer with JSON only, no other text: {"merchant": string, "date": the date exactly as printed (or null), "currency": ISO code or null, "total": number, "items": [{"name": string, "amount": number}]}. Amounts are numbers in units (12.50). Leave out tax, tip and service lines from items; they are included in total.`;
+  const ask = () => env.AI.run(SCAN_MODEL, { image: [...new Uint8Array(buf)], prompt, max_tokens: 1024 });
+  let out;
+  try {
+    out = await ask();
+  } catch (err) {
+    // This model asks for its licence to be accepted once, by sending "agree".
+    if (!/agree/i.test(err.message)) throw new HttpError(502, `couldn’t read the receipt (${err.message})`);
+    // Cloudflare confirms the licence with an error ("Thank you for agreeing").
+    await env.AI.run(SCAN_MODEL, { prompt: 'agree' }).catch(() => {});
+    try {
+      out = await ask();
+    } catch (err2) {
+      throw new HttpError(502, `couldn’t read the receipt (${err2.message})`);
+    }
+  }
+  // The model answers with the object itself, or with text containing it.
+  let r = out?.response && typeof out.response === 'object' ? out.response : null;
+  if (!r) {
+    const m = String(out?.response ?? out?.description ?? '').match(/\{[\s\S]*\}/);
+    try {
+      r = m && JSON.parse(m[0]);
+    } catch {
+      r = null;
+    }
+  }
+  check(r, 'couldn’t read the receipt; try a sharper, straighter photo', 422);
+  // Dates: ISO, or day/month/year as printed on European receipts.
+  let date = String(r.date || '');
+  const dmy = date.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
+  if (dmy) date = `${dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  const num = (v) => (typeof v === 'number' ? v : Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')));
+  // Service, tax and tip lines stay out of the items: as the gap between the
+  // items and the total, they're shared in proportion.
+  const EXTRA = /\b(service|servizio|coperto|tip|gratuity|pourboire|tax|vat|iva|tva|mwst|surcharge|cover charge)\b/i;
+  const items = (Array.isArray(r.items) ? r.items : []).map((it) => ({ name: String(it.name || '').slice(0, 80), amount: num(it.amount) })).filter((it) => it.name && it.amount > 0 && !EXTRA.test(it.name));
+  return json({
+    description: String(r.merchant || '').slice(0, 120) || null,
+    date: /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date)) ? date : null,
+    currency: CURRENCIES.includes(String(r.currency || '').toUpperCase()) ? String(r.currency).toUpperCase() : null,
+    total: num(r.total) > 0 ? num(r.total) : null,
+    items,
+  });
 });
 
 // ---------- API keys (for the MCP endpoint) ----------
@@ -292,6 +520,11 @@ async function handle(request, env) {
 }
 
 export default {
+  // Daily: add the copies of recurring expenses that are due.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runRecurring(env));
+  },
+
   async fetch(request, env) {
     const started = Date.now();
     const res = await handle(request, env);

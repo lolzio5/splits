@@ -20,7 +20,8 @@ const INSTRUCTIONS = `Splits tracks shared expenses in groups (like Splitwise).
 - Amounts are in the group's currency, in units (12.5 = 12.50), unless an expense gives another currency, which is converted at that day's ECB rate.
 - Refer to groups and people by name (case-insensitive, unique prefixes work) or id; "me" is the key's owner. If you are in only one active group, group can be left out.
 - add_expenses takes up to ${MAX_BATCH} expenses at once. Defaults: date today, paid by me, split equally between all members. Give a ref (e.g. a receipt or transaction id) to make retries safe: an expense with a ref already used in the group is skipped.
-- Splits: equal (optionally between some people), exact amounts, percent (summing to 100) or shares; several payers via payers.
+- Splits: equal (optionally between some people), exact amounts, percent (summing to 100), shares, or items (an itemised bill); several payers via payers; repeat makes an expense recurring.
+- Expenses in another currency are converted to the group's; changing a group's currency (in the app) converts them all.
 - Every change returns the group's balances (positive: is owed; negative: owes) and the payments that would settle everyone up.`;
 
 // ---------- names ----------
@@ -115,6 +116,7 @@ function toBody(input, mem, me, defaults = {}) {
   if (input.category != null) b.category = input.category;
   if (input.notes != null) b.notes = input.notes;
   if (input.ref != null) b.ref = String(input.ref);
+  if (input.repeat !== undefined) b.repeat = input.repeat || null;
   const amount = b.amount_cents;
   if (input.payers != null) {
     b.payers = input.payers.map((p) => ({ id: personIn(mem, me, p.name ?? p.person).id, cents: cents(p.amount, `what ${p.name} paid`) }));
@@ -123,7 +125,14 @@ function toBody(input, mem, me, defaults = {}) {
   } else if (b.payers.length === 1 && input.amount != null) {
     b.payers = [{ id: b.payers[0].id, cents: amount }];
   }
-  const split = input.split ?? b.split ?? 'equal';
+  if (input.items != null) {
+    // Itemised: each item shared by who had it; extras on top in proportion.
+    b.split = 'items';
+    b.items = input.items.map((it) => ({ name: String(it.name ?? ''), cents: cents(it.amount, `the price of ${it.name}`), people: (it.people ?? mem.map((m) => m.name)).map((n) => personIn(mem, me, n).id) }));
+    delete b.shares;
+    return b;
+  }
+  const split = input.split ?? (b.split === 'items' ? 'equal' : b.split) ?? 'equal';
   if (input.split != null || input.between != null || input.values != null || !b.shares) {
     b.split = split;
     if (split === 'equal') {
@@ -158,6 +167,8 @@ const EXPENSE_FIELDS = {
   category: { ...S, description: 'General, Food & drink, Groceries, Transport, Accommodation, Activities, Shopping, Bills, Rent, Gifts, Other' },
   notes: S,
   ref: { ...S, description: 'Your id for it (receipt, bank transaction); an expense with a ref already in the group is skipped' },
+  items: { type: 'array', description: 'Itemised bill instead of split: each item shared equally by who had it (default everyone); anything amount adds on top (tax, tip) is shared in proportion', items: { type: 'object', properties: { name: S, amount: N, people: { type: 'array', items: S } }, required: ['name', 'amount'] } },
+  repeat: { type: 'string', enum: ['weekly', 'monthly', 'yearly'], description: 'Make it recurring: a copy is added automatically on each due date' },
 };
 
 const TOOLS = [

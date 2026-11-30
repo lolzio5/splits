@@ -3,13 +3,24 @@
 
 import { owners } from './auth.js';
 import { CURRENCIES, rate } from './fx.js';
-import { balances, pairwise, proportional, shares, simplify } from '../public/split.js';
+import { balances, itemized, pairwise, proportional, shares, simplify } from '../public/split.js';
 
 export const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export const SPLITS = ['equal', 'exact', 'percent', 'shares'];
+export const SPLITS = ['equal', 'exact', 'percent', 'shares', 'items'];
+export const REPEATS = ['weekly', 'monthly', 'yearly'];
+
+// The next date after `date` for a repeat (a monthly expense on the 31st
+// falls on the last day of shorter months).
+export function nextDate(date, repeat) {
+  const [y, m, d] = date.split('-').map(Number);
+  if (repeat === 'weekly') return new Date(Date.UTC(y, m - 1, d + 7)).toISOString().slice(0, 10);
+  const months = repeat === 'yearly' ? 12 : 1;
+  const last = new Date(Date.UTC(y, m - 1 + months + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m - 1 + months, Math.min(d, last))).toISOString().slice(0, 10);
+}
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -98,8 +109,15 @@ export async function prepareExpense(db, g, memberIds, b) {
   check(payers.length, 'choose who paid');
   check(payers.every((p) => memberIds.has(p.id) && Number.isInteger(p.cents)), 'everyone who paid must be in the group');
   check(payers.reduce((s, p) => s + p.cents, 0) === b.amount_cents, 'what each person paid must add up to the amount');
-  const entries = Array.isArray(b.shares) ? b.shares : [];
+  const items = split === 'items' ? (Array.isArray(b.items) ? b.items : []) : null;
+  if (items) {
+    check(items.length && items.length <= 100, 'add between 1 and 100 items');
+    for (const it of items) check(Array.isArray(it.people) && it.people.every((p) => memberIds.has(p)), 'everyone who had an item must be in the group');
+  }
+  const entries = items ? [] : Array.isArray(b.shares) ? b.shares : [];
   check(entries.every((e) => memberIds.has(e.id)), 'everyone sharing it must be in the group');
+  const repeat = isPayment ? null : b.repeat || null;
+  check(repeat == null || REPEATS.includes(repeat), 'repeat must be weekly, monthly or yearly');
   if (isPayment) check(entries.length === 1 && payers.length === 1 && entries[0].id !== payers[0].id, 'a payment goes from one person to another');
 
   let total = b.amount_cents;
@@ -119,7 +137,10 @@ export async function prepareExpense(db, g, memberIds, b) {
   const paid = scale(payers.map((p) => [p.id, p.cents]));
   let owed;
   try {
-    if (split === 'exact') {
+    if (items) {
+      owed = itemized(b.amount_cents, items.map((it) => ({ cents: it.cents, people: it.people }))); // as typed
+      if (original != null) owed = proportional(total, [...owed]);
+    } else if (split === 'exact') {
       const exact = entries.map((e) => ({ id: e.id, value: isPayment ? b.amount_cents : e.value }));
       owed = shares(b.amount_cents, 'exact', exact); // checked as typed
       if (original != null) owed = proportional(total, [...owed]);
@@ -130,10 +151,14 @@ export async function prepareExpense(db, g, memberIds, b) {
     throw new HttpError(400, err.message);
   }
   return {
-    row: { date: b.date, description, category: text(b.category, 40) || null, notes: text(b.notes, 1000) || null, amount_cents: total, original_cents: original, currency: original != null ? currency : null, split, is_payment: isPayment ? 1 : 0 },
+    row: {
+      date: b.date, description, category: text(b.category, 40) || null, notes: text(b.notes, 1000) || null, amount_cents: total, original_cents: original, currency: original != null ? currency : null, split, is_payment: isPayment ? 1 : 0,
+      items: items ? JSON.stringify(items.map((it) => ({ name: text(it.name, 80), cents: it.cents, people: it.people }))) : null,
+      repeat, repeat_next: repeat ? nextDate(b.date, repeat) : null,
+    },
     paid,
     owed,
-    values: new Map(split === 'equal' ? [] : entries.map((e) => [e.id, isPayment ? null : e.value])),
+    values: new Map(split === 'equal' || items ? [] : entries.map((e) => [e.id, isPayment ? null : e.value])),
   };
 }
 
@@ -167,9 +192,9 @@ export async function createExpense(db, me, g, b) {
   const x = await prepareExpense(db, g, memberIds, b);
   const r = x.row;
   const row = await db.prepare(
-    `INSERT INTO expenses (group_id, date, description, category, notes, amount_cents, original_cents, currency, split, is_payment, created_by, external_ref)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-  ).bind(g.id, r.date, r.description, r.category, r.notes, r.amount_cents, r.original_cents, r.currency, r.split, r.is_payment, me.email, ref).first();
+    `INSERT INTO expenses (group_id, date, description, category, notes, amount_cents, original_cents, currency, split, is_payment, created_by, external_ref, items, repeat, repeat_next, repeat_of)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+  ).bind(g.id, r.date, r.description, r.category, r.notes, r.amount_cents, r.original_cents, r.currency, r.split, r.is_payment, me.email, ref, r.items, r.repeat, r.repeat_next, b.repeat_of ?? null).first();
   await db.batch(writeParts(db, row.id, x));
   await log(db, g.id, row.id, me.name, 'added', `${r.is_payment ? 'recorded a payment' : `added “${r.description}”`} (${money(r.amount_cents, g.currency)})`);
   return { id: row.id, amount_cents: r.amount_cents };
@@ -183,8 +208,9 @@ export async function updateExpense(db, me, id, b) {
   const r = x.row;
   await db.batch([
     db.prepare(`UPDATE expenses SET date = ?, description = ?, category = ?, notes = ?, amount_cents = ?, original_cents = ?, currency = ?, split = ?, is_payment = ?,
-                updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-      .bind(r.date, r.description, r.category, r.notes, r.amount_cents, r.original_cents, r.currency, r.split, r.is_payment, me.email, e.id),
+                items = ?, repeat = ?, repeat_next = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .bind(r.date, r.description, r.category, r.notes, r.amount_cents, r.original_cents, r.currency, r.split, r.is_payment,
+        r.items, r.repeat, r.repeat && e.repeat === r.repeat && e.repeat_next && e.repeat_next > r.date ? e.repeat_next : r.repeat_next, me.email, e.id),
     ...writeParts(db, e.id, x),
   ]);
   await log(db, g.id, e.id, me.name, 'edited', `edited “${r.description}” (${money(r.amount_cents, g.currency)})`);
@@ -223,4 +249,83 @@ export async function myGroups(db, me) {
     });
   }
   return out;
+}
+
+// Changes a group's currency, converting every expense (including deleted
+// ones, so restoring stays right) to it at the rate of its own date. What was
+// typed is kept: an expense entered in the new currency goes back to exactly
+// that amount; payers and shares follow in proportion.
+export async function convertGroup(db, me, g, currency) {
+  const { results: ex } = await db.prepare('SELECT id, date, amount_cents, original_cents, currency FROM expenses WHERE group_id = ?').bind(g.id).all();
+  const [{ results: pay }, { results: sh }] = await db.batch([
+    db.prepare('SELECT p.* FROM expense_payers p JOIN expenses e ON e.id = p.expense_id WHERE e.group_id = ?').bind(g.id),
+    db.prepare('SELECT s.* FROM expense_shares s JOIN expenses e ON e.id = s.expense_id WHERE e.group_id = ?').bind(g.id),
+  ]);
+  const stmts = [];
+  for (const e of ex) {
+    const typedCur = e.currency || g.currency;
+    const typed = e.original_cents ?? e.amount_cents;
+    let total = typed;
+    if (typedCur !== currency) {
+      try {
+        total = Math.round(typed * await rate(db, typedCur, currency, e.date));
+      } catch (err) {
+        throw new HttpError(502, `Couldn’t get the ${typedCur} to ${currency} rate for ${e.date} (${err.message}); nothing was changed.`);
+      }
+    }
+    const scaled = (rows) => (rows.length ? proportional(total, rows.map((r) => [r.person_id, r.amount_cents])) : new Map());
+    stmts.push(db.prepare('UPDATE expenses SET amount_cents = ?, original_cents = ?, currency = ? WHERE id = ?')
+      .bind(total, typedCur === currency ? null : typed, typedCur === currency ? null : typedCur, e.id));
+    for (const [pid, cents] of scaled(pay.filter((p) => p.expense_id === e.id))) stmts.push(db.prepare('UPDATE expense_payers SET amount_cents = ? WHERE expense_id = ? AND person_id = ?').bind(cents, e.id, pid));
+    for (const [pid, cents] of scaled(sh.filter((s) => s.expense_id === e.id))) stmts.push(db.prepare('UPDATE expense_shares SET amount_cents = ? WHERE expense_id = ? AND person_id = ?').bind(cents, e.id, pid));
+  }
+  stmts.push(db.prepare('UPDATE groups SET currency = ? WHERE id = ?').bind(currency, g.id));
+  for (let i = 0; i < stmts.length; i += 100) await db.batch(stmts.slice(i, i + 100));
+  await log(db, g.id, null, me.name, 'currency', `changed the currency from ${g.currency} to ${currency}, converting ${ex.length} expenses`);
+  return ex.length;
+}
+
+// Adds the copies of recurring expenses that are due (run daily by the
+// scheduled trigger, and catches up if days were missed).
+export async function runRecurring(env, today = new Date().toISOString().slice(0, 10)) {
+  const db = env.DB;
+  const { results: due } = await db.prepare('SELECT * FROM expenses WHERE repeat IS NOT NULL AND deleted_at IS NULL AND repeat_next <= ?').bind(today).all();
+  let added = 0;
+  for (const e of due) {
+    const g = await db.prepare('SELECT * FROM groups WHERE id = ?').bind(e.group_id).first();
+    if (!g || g.archived) continue;
+    const [{ results: pay }, { results: sh }] = await db.batch([
+      db.prepare('SELECT person_id, amount_cents FROM expense_payers WHERE expense_id = ?').bind(e.id),
+      db.prepare('SELECT person_id, amount_cents, value FROM expense_shares WHERE expense_id = ?').bind(e.id),
+    ]);
+    const typedOf = (c) => (e.original_cents ? Math.round((c * e.original_cents) / e.amount_cents) : c);
+    const by = { email: e.created_by || 'repeat', name: 'Repeat' };
+    let next = e.repeat_next;
+    while (next <= today) {
+      const body = {
+        date: next, description: e.description, category: e.category, notes: e.notes, currency: e.currency || g.currency,
+        amount_cents: e.original_cents ?? e.amount_cents, split: e.split, items: e.items ? JSON.parse(e.items) : undefined,
+        payers: pay.map((p) => ({ id: p.person_id, cents: typedOf(p.amount_cents) })),
+        shares: sh.map((s) => ({ id: s.person_id, value: e.split === 'exact' ? typedOf(s.amount_cents) : s.value })),
+        repeat_of: e.id,
+      };
+      // Payer amounts must add up exactly after rounding back to what was typed.
+      const diff = body.amount_cents - body.payers.reduce((t, p) => t + p.cents, 0);
+      if (diff && body.payers.length) body.payers[0].cents += diff;
+      if (e.split === 'exact' && body.shares.length) {
+        const d2 = body.amount_cents - body.shares.reduce((t, s) => t + s.value, 0);
+        body.shares[0].value += d2;
+      }
+      try {
+        await createExpense(db, by, g, body);
+        added += 1;
+      } catch (err) {
+        console.error('repeat failed', e.id, err.message);
+        break;
+      }
+      next = nextDate(next, e.repeat);
+    }
+    await db.prepare('UPDATE expenses SET repeat_next = ? WHERE id = ?').bind(next, e.id).run();
+  }
+  return added;
 }

@@ -5,11 +5,15 @@ tier, behind a login only the emails you choose can pass.
 
 - Groups with a currency; members can log in or just be names.
 - Expenses with one or more payers, split equally, by exact amounts,
-  percentages or shares. Other currencies convert at the ECB rate.
-- Balances, simplified debts, one-click payments, restorable deletes, activity.
+  percentages, shares or item by item. Other currencies convert at the ECB
+  rate, and changing a group's currency converts every expense.
+- Recurring expenses, receipts (photos or PDFs) and receipt scanning.
+- Balances, simplified debts, one-click payments, charts, search across
+  groups, totals in your home currency, CSV and JSON export.
 - An MCP server so assistants like Claude can add expenses for you.
 
-Runs on Workers, D1 and Zero Trust Access: free for up to 50 users.
+Runs on Workers, D1, R2, Workers AI and Zero Trust Access, all within their
+free tiers for a group of friends.
 
 ## Set up
 
@@ -22,6 +26,7 @@ cp wrangler.example.jsonc wrangler.jsonc   # your settings, not committed
 npx wrangler login
 npx wrangler d1 create splits              # put the database_id in wrangler.jsonc
 npm run db:migrate
+npx wrangler r2 bucket create splits-receipts
 ```
 
 **Login.** In Zero Trust (Free plan), Access → Applications → Add →
