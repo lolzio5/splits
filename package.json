@@ -1,6 +1,7 @@
 {
   "name": "splits",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "npm run build && wrangler dev --local --host localhost --local-upstream localhost:8787",

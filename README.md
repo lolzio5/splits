@@ -181,3 +181,7 @@ After changing the schema, add a new file in `migrations/` and run
   free, no key); only currency codes and dates are sent, and rates are cached.
 - The page and API send strict security headers (no third-party scripts, no
   framing) and ask search engines not to index the site.
+
+## Licence
+
+[MIT](LICENSE).
