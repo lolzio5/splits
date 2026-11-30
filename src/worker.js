@@ -254,8 +254,13 @@ async function handle(request, env) {
   const url = new URL(request.url);
   // The MCP endpoint has its own login (API keys), so Access is bypassed for
   // it (see README); everything else needs Access and the list of logins.
-  const mcp = url.pathname.match(/^\/mcp(?:\/(spl_[A-Za-z0-9_-]+))?\/?$/);
-  if (mcp) return handleMcp(request, env, mcp[1]);
+  // Anything else under /mcp is a plain 404: the bypassed path serves nothing
+  // but the endpoint.
+  if (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) {
+    const mcp = url.pathname.match(/^\/mcp(?:\/(spl_[A-Za-z0-9_-]+))?\/?$/);
+    if (mcp) return handleMcp(request, env, mcp[1]);
+    return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
+  }
   if (!url.pathname.startsWith('/api/')) {
     // The page itself only for people on the list; Access normally stops
     // others first.
