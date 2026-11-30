@@ -1,14 +1,17 @@
-// API for splits: groups, expenses, balances and who can log in. Static files
-// in dist/ are served by the assets binding; this Worker answers /api/*.
+// The Worker: the web API under /api, the MCP endpoint at /mcp, the page
+// itself (for people on the list), and the daily run of recurring expenses.
+// Static files in dist/ are served by the assets binding.
 
-import { identify, owners } from './auth.js';
 import { accessConfigured, syncAccess } from './access.js';
-import { CURRENCIES, rate } from './fx.js';
-import { handleMcp } from './mcp.js';
-import { hashKey, newKey } from './keys.js';
+import { identify, owners } from './auth.js';
 import {
-  EMAIL_RE, HttpError, convertGroup, runRecurring, allPeople, check, createExpense, deleteExpense, expenseFor, expensesOf, groupFor, log, loginEmails, members, myGroups, restoreExpense, settle, text, updateExpense,
+  EMAIL_RE, HttpError, allPeople, check, convertGroup, createExpense, deleteExpense, expenseFor, expensesOf, groupFor,
+  log, loginEmails, members, myGroups, restoreExpense, runRecurring, settle, text, today, updateExpense,
 } from './core.js';
+import { CURRENCIES, rate } from './fx.js';
+import { hashKey, newKey } from './keys.js';
+import { handleMcp } from './mcp.js';
+import { scanReceipt } from './scan.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 async function body(request) {
@@ -93,28 +96,18 @@ route('POST', '/api/logins/sync', async ({ db, env, me }) => {
 
 // Everything on the home page: each of my groups with my balance in it,
 // and what I owe or am owed person by person.
+// Totals are in my home currency: groups in another are converted at
+// today's rate (an estimate; each group keeps its own currency).
 route('GET', '/api/home', async ({ db, me }) => {
   const groups = await myGroups(db, me);
-  // Everything in my home currency, at today's rate (an estimate; each
-  // group keeps its own currency).
   const home = me.home_currency;
-  const today = new Date().toISOString().slice(0, 10);
-  const totals = { currency: home, owed: 0, owe: 0, approx: false };
+  const totals = { currency: home, owed: 0, owe: 0, approx: groups.some((g) => g.currency !== home) };
   for (const g of groups) {
-    let r = 1;
-    if (g.currency !== home) {
-      try {
-        r = await rate(db, g.currency, home, today);
-        totals.approx = true;
-      } catch {
-        r = null;
-      }
-    }
-    g.rate_to_home = r;
-    if (r == null) continue;
+    g.rate_to_home = g.currency === home ? 1 : await rate(db, g.currency, home, today()).catch(() => null);
+    if (g.rate_to_home == null) continue;
     for (const d of g.debts) {
-      if (d.to === me.person_id) totals.owed += Math.round(d.amount * r);
-      if (d.from === me.person_id) totals.owe += Math.round(d.amount * r);
+      if (d.to === me.person_id) totals.owed += Math.round(d.amount * g.rate_to_home);
+      if (d.from === me.person_id) totals.owe += Math.round(d.amount * g.rate_to_home);
     }
   }
   return json({ groups, totals });
@@ -135,9 +128,9 @@ route('POST', '/api/groups', async ({ db, request, me }) => {
   check(CURRENCIES.includes(currency), 'unsupported currency');
   const g = await db.prepare('INSERT INTO groups (name, currency, created_by) VALUES (?, ?, ?) RETURNING id').bind(name, currency, me.email).first();
   const ids = new Set([me.person_id, ...(Array.isArray(b.members) ? b.members.filter(Number.isInteger) : [])]);
-  for (const n of Array.isArray(b.newNames) ? b.newNames : []) {
-    const nm = text(n, 60);
-    if (nm) ids.add((await db.prepare('INSERT INTO people (name) VALUES (?) RETURNING id').bind(nm).first()).id);
+  for (const raw of Array.isArray(b.newNames) ? b.newNames : []) {
+    const newName = text(raw, 60);
+    if (newName) ids.add((await db.prepare('INSERT INTO people (name) VALUES (?) RETURNING id').bind(newName).first()).id);
   }
   await db.batch([...ids].map((id) => db.prepare('INSERT OR IGNORE INTO group_members (group_id, person_id) SELECT ?, id FROM people WHERE id = ?').bind(g.id, id)));
   await log(db, g.id, null, me.name, 'created', `created the group “${name}”`);
@@ -177,8 +170,10 @@ route('PUT', '/api/groups/:id', async ({ db, request, me, params }) => {
   check(CURRENCIES.includes(currency), 'unsupported currency');
   let defaultSplit = g.default_split;
   if ('default_split' in b) {
+    // { method: 'equal', people: [ids] } or { method, values: { id: value } }
     const d = b.default_split;
-    check(d == null || (['equal', 'exact', 'percent', 'shares'].includes(d.method) && (d.method === 'equal' ? Array.isArray(d.people) : d.values && typeof d.values === 'object')), 'bad default split');
+    const valid = d == null || (d.method === 'equal' ? Array.isArray(d.people) : ['exact', 'percent', 'shares'].includes(d.method) && d.values && typeof d.values === 'object');
+    check(valid, 'bad default split');
     defaultSplit = d == null ? null : JSON.stringify(d);
   }
   await db.prepare('UPDATE groups SET name = ?, simplify = ?, archived = ?, default_split = ? WHERE id = ?')
@@ -256,6 +251,8 @@ const csvCell = (v) => {
   const s = v == null ? '' : String(v);
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
+const csvLine = (cells) => cells.map(csvCell).join(',');
+const units = (cents) => (cents / 100).toFixed(2);
 const download = (body, type, name) => new Response(body, { headers: { 'content-type': type, 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'no-store' } });
 const safeName = (s) => s.replace(/[^\w.-]+/g, '-').replace(/^-|-$/g, '') || 'group';
 
@@ -266,24 +263,25 @@ route('GET', '/api/groups/:id/export.csv', async ({ db, me, params }) => {
   const g = await groupFor(db, me, params[0]);
   const mem = await members(db, g.id);
   const ex = (await expensesOf(db, g.id)).sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.id - y.id));
-  const lines = [['Date', 'Description', 'Category', 'Cost', 'Currency', ...mem.map((m) => m.name)].map(csvCell).join(','), ''];
+  const lines = [csvLine(['Date', 'Description', 'Category', 'Cost', 'Currency', ...mem.map((m) => m.name)]), ''];
   const total = Object.fromEntries(mem.map((m) => [m.id, 0]));
   for (const e of ex) {
     const net = Object.fromEntries(mem.map((m) => [m.id, 0]));
-    for (const [id, c] of e.payers) net[id] = (net[id] || 0) + c;
-    for (const [id, c] of e.shares) net[id] = (net[id] || 0) - c;
+    for (const [id, c] of e.payers) net[id] += c;
+    for (const [id, c] of e.shares) net[id] -= c;
     for (const m of mem) total[m.id] += net[m.id];
-    lines.push([e.date, e.is_payment ? 'Payment' : e.description, e.is_payment ? 'Payment' : e.category || 'General', (e.amount_cents / 100).toFixed(2), g.currency, ...mem.map((m) => (net[m.id] / 100).toFixed(2))].map(csvCell).join(','));
+    const [description, category] = e.is_payment ? ['Payment', 'Payment'] : [e.description, e.category || 'General'];
+    lines.push(csvLine([e.date, description, category, units(e.amount_cents), g.currency, ...mem.map((m) => units(net[m.id]))]));
   }
-  lines.push('', [new Date().toISOString().slice(0, 10), 'Total balance', ' ', ' ', g.currency, ...mem.map((m) => (total[m.id] / 100).toFixed(2))].map(csvCell).join(','));
-  return download(`${lines.join('\n')}\n`, 'text/csv; charset=utf-8', `${safeName(g.name)}_${new Date().toISOString().slice(0, 10)}.csv`);
+  lines.push('', csvLine([today(), 'Total balance', ' ', ' ', g.currency, ...mem.map((m) => units(total[m.id]))]));
+  return download(`${lines.join('\n')}\n`, 'text/csv; charset=utf-8', `${safeName(g.name)}_${today()}.csv`);
 });
 
 // Everything I can see, as JSON: a full backup of my groups.
 route('GET', '/api/export.json', async ({ db, me }) => {
   const out = { app: 'splits', exported_at: new Date().toISOString(), me: { email: me.email, name: me.name }, groups: [] };
-  for (const g0 of await myGroups(db, me)) {
-    const g = await groupFor(db, me, g0.id);
+  for (const { id } of await myGroups(db, me)) {
+    const g = await groupFor(db, me, id);
     const mem = await members(db, g.id);
     const names = Object.fromEntries(mem.map((m) => [m.id, m.name]));
     const ex = await expensesOf(db, g.id);
@@ -298,7 +296,7 @@ route('GET', '/api/export.json', async ({ db, me }) => {
       })),
     });
   }
-  return download(JSON.stringify(out, null, 2), 'application/json', `splits_${new Date().toISOString().slice(0, 10)}.json`);
+  return download(JSON.stringify(out, null, 2), 'application/json', `splits_${today()}.json`);
 });
 
 // Search across all my groups.
@@ -311,11 +309,11 @@ route('GET', '/api/search', async ({ db, me, url }) => {
   for (const g of await myGroups(db, me)) {
     const mem = await members(db, g.id);
     const names = Object.fromEntries(mem.map((m) => [m.id, m.name]));
+    // Text matches the description, notes, category or anyone in it.
+    const words = (e) => [e.description, e.notes, e.category, ...[...e.payers, ...e.shares].map(([id]) => names[id])];
     for (const e of await expensesOf(db, g.id)) {
-      if (q && ![e.description, e.notes, e.category, ...e.payers.map(([id]) => names[id]), ...e.shares.map(([id]) => names[id])].some((t) => String(t || '').toLowerCase().includes(q))) continue;
-      if (from && e.date < from) continue;
-      if (to && e.date > to) continue;
-      if (category && e.category !== category) continue;
+      if (q && !words(e).some((t) => String(t || '').toLowerCase().includes(q))) continue;
+      if ((from && e.date < from) || (to && e.date > to) || (category && e.category !== category)) continue;
       const mine = (Object.fromEntries(e.payers)[me.person_id] || 0) - (Object.fromEntries(e.shares)[me.person_id] || 0);
       results.push({ id: e.id, group_id: g.id, group: g.name, currency: g.currency, date: e.date, description: e.is_payment ? 'Payment' : e.description, category: e.category, amount_cents: e.amount_cents, is_payment: e.is_payment, mine });
     }
@@ -329,23 +327,22 @@ route('GET', '/api/search', async ({ db, me, url }) => {
 route('GET', '/api/groups/:id/stats', async ({ db, me, params }) => {
   const g = await groupFor(db, me, params[0]);
   const ex = (await expensesOf(db, g.id)).filter((e) => !e.is_payment);
-  const cat = {};
-  const month = {};
+  const byCategory = new Map();
+  const byMonth = new Map();
+  const add = (map, name, e) => {
+    const row = map.get(name) || { name, total: 0, mine: 0 };
+    row.total += e.amount_cents;
+    row.mine += Object.fromEntries(e.shares)[me.person_id] || 0;
+    map.set(name, row);
+  };
   for (const e of ex) {
-    const k = e.category || 'General';
-    const m = e.date.slice(0, 7);
-    const mine = Object.fromEntries(e.shares)[me.person_id] || 0;
-    cat[k] = cat[k] || { total: 0, mine: 0 };
-    month[m] = month[m] || { total: 0, mine: 0 };
-    cat[k].total += e.amount_cents;
-    cat[k].mine += mine;
-    month[m].total += e.amount_cents;
-    month[m].mine += mine;
+    add(byCategory, e.category || 'General', e);
+    add(byMonth, e.date.slice(0, 7), e);
   }
   return json({
     currency: g.currency,
-    categories: Object.entries(cat).map(([name, v]) => ({ name, ...v })).sort((x, y) => y.total - x.total),
-    months: Object.entries(month).map(([name, v]) => ({ name, ...v })).sort((x, y) => (x.name < y.name ? -1 : 1)),
+    categories: [...byCategory.values()].sort((x, y) => y.total - x.total),
+    months: [...byMonth.values()].sort((x, y) => (x.name < y.name ? -1 : 1)),
   });
 });
 
@@ -389,57 +386,19 @@ route('DELETE', '/api/expenses/:id/receipt', async ({ db, env, me, params }) => 
   return json({ ok: true });
 });
 
-// Reads a receipt photo with Workers AI (a vision model, free daily
-// allowance) into a draft expense: description, total, currency, date and
-// items. Nothing is saved; the app fills the form with it.
-const SCAN_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
+// Reads a receipt photo into a draft expense for the form (see scan.js).
 route('POST', '/api/scan', async ({ env, request }) => {
   check(env.AI, 'receipt scanning isn’t set up (no Workers AI binding)', 501);
   const { type, buf } = await receiptBody(request);
   check(type.startsWith('image/') && type !== 'image/heic', 'scan a JPEG, PNG or WebP photo');
-  const prompt = `Read this receipt. Answer with JSON only, no other text: {"merchant": string, "date": the date exactly as printed (or null), "currency": ISO code or null, "total": number, "items": [{"name": string, "amount": number}]}. Amounts are numbers in units (12.50). Leave out tax, tip and service lines from items; they are included in total.`;
-  const ask = () => env.AI.run(SCAN_MODEL, { image: [...new Uint8Array(buf)], prompt, max_tokens: 1024 });
-  let out;
+  let draft;
   try {
-    out = await ask();
+    draft = await scanReceipt(env.AI, buf);
   } catch (err) {
-    // This model asks for its licence to be accepted once, by sending "agree".
-    if (!/agree/i.test(err.message)) throw new HttpError(502, `couldn’t read the receipt (${err.message})`);
-    // Cloudflare confirms the licence with an error ("Thank you for agreeing").
-    await env.AI.run(SCAN_MODEL, { prompt: 'agree' }).catch(() => {});
-    try {
-      out = await ask();
-    } catch (err2) {
-      throw new HttpError(502, `couldn’t read the receipt (${err2.message})`);
-    }
+    throw new HttpError(502, `couldn’t read the receipt (${err.message})`);
   }
-  // The model answers with the object itself, or with text containing it.
-  let r = out?.response && typeof out.response === 'object' ? out.response : null;
-  if (!r) {
-    const m = String(out?.response ?? out?.description ?? '').match(/\{[\s\S]*\}/);
-    try {
-      r = m && JSON.parse(m[0]);
-    } catch {
-      r = null;
-    }
-  }
-  check(r, 'couldn’t read the receipt; try a sharper, straighter photo', 422);
-  // Dates: ISO, or day/month/year as printed on European receipts.
-  let date = String(r.date || '');
-  const dmy = date.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
-  if (dmy) date = `${dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
-  const num = (v) => (typeof v === 'number' ? v : Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')));
-  // Service, tax and tip lines stay out of the items: as the gap between the
-  // items and the total, they're shared in proportion.
-  const EXTRA = /\b(service|servizio|coperto|tip|gratuity|pourboire|tax|vat|iva|tva|mwst|surcharge|cover charge)\b/i;
-  const items = (Array.isArray(r.items) ? r.items : []).map((it) => ({ name: String(it.name || '').slice(0, 80), amount: num(it.amount) })).filter((it) => it.name && it.amount > 0 && !EXTRA.test(it.name));
-  return json({
-    description: String(r.merchant || '').slice(0, 120) || null,
-    date: /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date)) ? date : null,
-    currency: CURRENCIES.includes(String(r.currency || '').toUpperCase()) ? String(r.currency).toUpperCase() : null,
-    total: num(r.total) > 0 ? num(r.total) : null,
-    items,
-  });
+  check(draft, 'couldn’t read the receipt; try a sharper, straighter photo', 422);
+  return json(draft);
 });
 
 // ---------- API keys (for the MCP endpoint) ----------
@@ -480,18 +439,15 @@ const PAGE_HEADERS = {
 
 async function handle(request, env) {
   const url = new URL(request.url);
-  // The MCP endpoint has its own login (API keys), so Access is bypassed for
-  // it (see README); everything else needs Access and the list of logins.
-  // Anything else under /mcp is a plain 404: the bypassed path serves nothing
-  // but the endpoint.
+  // The MCP endpoint logs in with API keys, so Access is bypassed for /mcp
+  // (see README): nothing else is served under it.
   if (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) {
     const mcp = url.pathname.match(/^\/mcp(?:\/(spl_[A-Za-z0-9_-]+))?\/?$/);
     if (mcp) return handleMcp(request, env, mcp[1]);
     return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
   }
   if (!url.pathname.startsWith('/api/')) {
-    // The page itself only for people on the list; Access normally stops
-    // others first.
+    // The page only for people on the list (Access normally stops others first).
     if (url.pathname === '/' && !(await identify(request, env).catch(() => null))) {
       return new Response('You aren’t on the list of people who can use this site. Ask the owner to add your email.', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
     }

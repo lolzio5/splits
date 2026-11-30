@@ -30,6 +30,7 @@ const toCents = (s) => {
   const v = parseFloat(String(s).replace(/[^0-9.,-]/g, '').replace(',', '.'));
   return Number.isFinite(v) ? Math.round(v * 100) : NaN;
 };
+const toInput = (cents) => (cents / 100).toFixed(2);
 const today = () => new Date().toISOString().slice(0, 10);
 const shortDate = (d) => new Date(`${d}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: d.slice(0, 4) === today().slice(0, 4) ? undefined : 'numeric' });
 const CATEGORIES = ['General', 'Food & drink', 'Groceries', 'Transport', 'Accommodation', 'Activities', 'Shopping', 'Bills', 'Rent', 'Gifts', 'Other'];
@@ -43,30 +44,21 @@ function toast(msg, isError = false) {
   toastTimer = setTimeout(() => { t.className = ''; }, isError ? 5000 : 2500);
 }
 
-async function api(method, path, body) {
+async function request(method, path, body, type) {
   let res;
   try {
-    res = await fetch(path, {
-      method, credentials: 'same-origin', redirect: 'manual',
-      headers: body ? { 'content-type': 'application/json' } : {},
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    res = await fetch(path, { method, body, credentials: 'same-origin', redirect: 'manual', headers: type ? { 'content-type': type } : {} });
   } catch {
     throw new Error('Network error, or your login has expired. Reload the page.');
   }
+  // Access sends an expired session to its login page.
   if (res.type === 'opaqueredirect' || res.status === 0) throw new Error('Your login has expired. Reload the page.');
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
-// Sends a file as the request body (receipts).
-async function upload(method, path, file) {
-  const res = await fetch(path, { method, credentials: 'same-origin', redirect: 'manual', headers: { 'content-type': file.type || 'application/octet-stream' }, body: file });
-  if (res.type === 'opaqueredirect' || res.status === 0) throw new Error('Your login has expired. Reload the page.');
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
-  return data;
-}
+const api = (method, path, data) => request(method, path, data && JSON.stringify(data), data && 'application/json');
+const upload = (method, path, file) => request(method, path, file, file.type || 'application/octet-stream');
 
 async function run(fn) {
   try {
@@ -103,6 +95,10 @@ function dialog(title, body, buttons, { wide = false, onSave = null } = {}) {
 const state = { me: null, people: [], currencies: [] };
 const personName = (id) => (id === state.me?.person_id ? 'You' : state.people.find((p) => p.id === id)?.name ?? '?');
 const mount = (...nodes) => document.getElementById('app').replaceChildren(...nodes.flat().filter(Boolean));
+const currencySelect = (selected, attrs = {}) => h('select', attrs, state.currencies.map((c) => h('option', { value: c, selected: c === selected }, c)));
+// Names within a group, "You" for me.
+const namer = (members) => (id) => (id === state.me.person_id ? 'You' : members.find((m) => m.id === id)?.name ?? personName(id));
+const balanceClass = (v) => (v > 0 ? 'owed' : v < 0 ? 'owe' : 'muted');
 
 async function loadInit() {
   const init = await api('GET', '/api/init');
@@ -121,29 +117,25 @@ function debtLine(d, cur) {
 // ---------- home ----------
 
 async function home() {
-  const { groups, totals: tot } = await api('GET', '/api/home');
-  const active = groups.filter((g) => !g.archived);
-  // Totals in my home currency (converted at today's rate when a group uses another).
-  const hc = tot.currency;
-  const totals = { [hc]: { owed: tot.owed, owe: tot.owe } };
-  const curs = tot.owed || tot.owe ? [hc] : [];
-  const homeSel = h('select', { class: 'small', onchange: (ev) => run(async () => { await api('PUT', '/api/me', { home_currency: ev.target.value }); state.me.home_currency = ev.target.value; route(); }) },
-    state.currencies.map((c) => h('option', { value: c, selected: c === hc }, c)));
+  const { groups, totals } = await api('GET', '/api/home');
+  // Totals are in my home currency; groups in another are converted at today's rate.
+  const hc = totals.currency;
+  const homeSelect = currencySelect(hc, { class: 'small', onchange: (ev) => run(async () => { await api('PUT', '/api/me', { home_currency: ev.target.value }); state.me.home_currency = ev.target.value; route(); }) });
+  const stat = (label, value, cls = '') => h('div', { class: 'card stat' }, h('div', { class: 'label' }, label), h('div', { class: `value ${cls}` }, value));
   mount(
     h('div', { class: 'toolbar' }, h('h1', {}, 'Your balances'), h('span', { class: 'spacer' }),
       h('button', { class: 'primary', onclick: newGroup }, '+ New group')),
     h('div', { class: 'grid stats' },
-      curs.length ? curs.map((c) => [
-        h('div', { class: 'card stat' }, h('div', { class: 'label' }, `You are owed${curs.length > 1 ? ` (${c})` : ''}`), h('div', { class: 'value owed' }, money(totals[c].owed, c))),
-        h('div', { class: 'card stat' }, h('div', { class: 'label' }, `You owe${curs.length > 1 ? ` (${c})` : ''}`), h('div', { class: 'value owe' }, money(totals[c].owe, c))),
-      ]) : h('div', { class: 'card stat' }, h('div', { class: 'label' }, 'Balance'), h('div', { class: 'value' }, 'All settled up'))),
-    h('p', { class: 'muted small' }, 'Totals in ', homeSel, tot.approx ? ' · groups in other currencies converted at today’s rate' : ''),
+      totals.owed || totals.owe
+        ? [stat('You are owed', money(totals.owed, hc), 'owed'), stat('You owe', money(totals.owe, hc), 'owe')]
+        : stat('Balance', 'All settled up')),
+    h('p', { class: 'muted small' }, 'Totals in ', homeSelect, totals.approx ? ' · groups in other currencies converted at today’s rate' : ''),
     h('div', { class: 'card' },
       h('h2', {}, 'Groups'),
-      groups.length ? h('ul', { class: 'list' }, [...active, ...groups.filter((g) => g.archived)].map((g) => h('li', { class: g.archived ? 'archived' : '' },
+      groups.length ? h('ul', { class: 'list' }, groups.map((g) => h('li', { class: g.archived ? 'archived' : '' },
         h('a', { href: `#/groups/${g.id}`, class: 'grow' }, h('strong', {}, g.name), g.archived ? h('span', { class: 'pill' }, 'archived') : null,
           h('div', { class: 'muted small' }, `${g.count} expense${g.count === 1 ? '' : 's'}${g.last ? ` · last ${shortDate(g.last)}` : ''}`)),
-        h('span', { class: `num ${g.mine > 0 ? 'owed' : g.mine < 0 ? 'owe' : 'muted'}` },
+        h('span', { class: `num ${balanceClass(g.mine)}` },
           g.mine > 0 ? `you are owed ${money(g.mine, g.currency)}` : g.mine < 0 ? `you owe ${money(-g.mine, g.currency)}` : 'settled up',
           g.mine && g.currency !== hc && g.rate_to_home ? h('div', { class: 'muted small' }, `≈ ${money(Math.abs(Math.round(g.mine * g.rate_to_home)), hc)}`) : null))))
         : h('p', { class: 'muted' }, 'No groups yet. Make one for a trip, a flat or a friend.')),
@@ -172,9 +164,9 @@ function peoplePicker(selected = new Set()) {
 
 async function newGroup() {
   const name = h('input', { type: 'text', required: true, placeholder: 'e.g. Lisbon trip' });
-  const currency = h('select', {}, state.currencies.map((c) => h('option', { value: c, selected: c === 'GBP' }, c)));
+  const currency = currencySelect(state.me.home_currency || 'GBP');
   const picker = peoplePicker();
-  const choice = await dialog('New group', [
+  await dialog('New group', [
     h('div', { class: 'form-row' }, h('label', { class: 'field grow' }, 'Name', name), h('label', { class: 'field' }, 'Currency', currency)),
     h('p', { class: 'muted small' }, 'You are in it. Who else?'),
     picker.el,
@@ -184,7 +176,6 @@ async function newGroup() {
     location.hash = `#/groups/${r.id}`;
     return true;
   } });
-  if (choice !== 'save') return;
 }
 
 async function groupPage(id) {
@@ -192,7 +183,7 @@ async function groupPage(id) {
   const g = d.group;
   const cur = g.currency;
   const me = state.me.person_id;
-  const nameIn = (pid) => (pid === me ? 'You' : d.members.find((m) => m.id === pid)?.name ?? personName(pid));
+  const nameIn = namer(d.members);
 
   const balanceRows = d.members.map((m) => ({ m, v: d.balances[m.id] || 0 })).sort((a, b) => b.v - a.v);
   const record = (debt) => paymentDialog(d, { from: debt.from, to: debt.to, amount: debt.amount });
@@ -210,7 +201,7 @@ async function groupPage(id) {
         h('h2', {}, 'Balances'),
         h('ul', { class: 'list' }, balanceRows.map(({ m, v }) => h('li', {},
           h('span', { class: 'grow' }, nameIn(m.id), m.email ? '' : h('span', { class: 'muted small' }, ' · name only')),
-          h('span', { class: `num ${v > 0 ? 'owed' : v < 0 ? 'owe' : 'muted'}` }, v > 0 ? `gets back ${money(v, cur)}` : v < 0 ? `owes ${money(-v, cur)}` : 'settled up')))),
+          h('span', { class: `num ${balanceClass(v)}` }, v > 0 ? `gets back ${money(v, cur)}` : v < 0 ? `owes ${money(-v, cur)}` : 'settled up')))),
         h('p', { class: 'muted small' }, `Total spent ${money(d.totals.spent, cur)}`, d.totals.shares[me] ? ` · your share ${money(d.totals.shares[me], cur)}` : '')),
       h('div', { class: 'card' },
         h('h2', {}, g.simplify ? 'To settle up' : 'Who owes whom'),
@@ -238,7 +229,7 @@ async function groupPage(id) {
               e.is_payment ? 'payment' : [payerText, ' ', money(e.amount_cents, cur)],
               e.currency ? ` (${money(e.original_cents, e.currency)})` : '',
               e.category && !e.is_payment ? ` · ${e.category}` : '')),
-          h('span', { class: `num small ${mine > 0 ? 'owed' : mine < 0 ? 'owe' : 'muted'}` },
+          h('span', { class: `num small ${balanceClass(mine)}` },
             e.is_payment ? money(e.amount_cents, cur) : mine > 0 ? `you lent ${money(mine, cur)}` : mine < 0 ? `you borrowed ${money(-mine, cur)}` : 'not involved'));
       })) : h('p', { class: 'muted' }, 'No expenses yet.')),
     d.expenses.some((e) => !e.is_payment) && chartsCard(g),
@@ -265,15 +256,14 @@ async function groupPage(id) {
 function groupSettings(d) {
   const g = d.group;
   const name = h('input', { type: 'text', value: g.name });
-  const currency = h('select', {}, state.currencies.map((c) => h('option', { value: c, selected: c === g.currency }, c)));
+  const currency = currencySelect(g.currency);
   const def = g.default_split ? JSON.parse(g.default_split) : null;
   const nameOf = (id) => d.members.find((m) => m.id === Number(id))?.name ?? '?';
   const defText = !def ? 'Equally between everyone (the usual)'
     : def.method === 'equal' ? `Equally between ${def.people.map(nameOf).join(', ')}`
       : `${{ exact: 'Exact amounts', percent: 'Percentages', shares: 'Shares' }[def.method]}: ${Object.entries(def.values).map(([id, v]) => `${nameOf(id)} ${def.method === 'exact' ? money(v, g.currency) : def.method === 'percent' ? `${v}%` : v}`).join(', ')}`;
   const save = () => run(async () => {
-    const changing = currency.value !== g.currency;
-    if (changing && d.expenses.length && !confirm(`Change the currency to ${currency.value}? Every expense is converted from what was entered at the rate on its own date, and balances will be in ${currency.value}.`)) return;
+    if (currency.value !== g.currency && d.expenses.length && !confirm(`Change the currency to ${currency.value}? Every expense is converted from what was entered at the rate on its own date, and balances will be in ${currency.value}.`)) return;
     const r = await api('PUT', `/api/groups/${g.id}`, { name: name.value, currency: currency.value });
     toast(r.converted ? `Saved · ${r.converted} expenses converted to ${currency.value}` : 'Saved');
     route();
@@ -341,16 +331,16 @@ async function expenseDialog(d, existing = null) {
   const g = d.group;
   const me = state.me.person_id;
   const ids = d.members.map((m) => m.id);
-  const nameIn = (pid) => (pid === me ? 'You' : d.members.find((m) => m.id === pid)?.name ?? '?');
+  const nameIn = namer(d.members);
   const e = existing;
-  const typedCur = e?.currency || g.currency;
-  const typed = (cents) => (e?.currency ? Math.round((cents * e.original_cents) / e.amount_cents) : cents); // back to what was typed
+  // Amounts as they were typed (in the expense's own currency, if not the group's).
+  const typed = (cents) => (e?.currency ? Math.round((cents * e.original_cents) / e.amount_cents) : cents);
   // A new expense starts from the group's default split, if it has one.
   const def = !e && g.default_split ? JSON.parse(g.default_split) : null;
 
   const desc = h('input', { type: 'text', required: true, value: e?.description || '', placeholder: 'e.g. Dinner' });
-  const amount = h('input', { type: 'text', inputmode: 'decimal', required: true, value: e ? (((e.original_cents ?? e.amount_cents)) / 100).toFixed(2) : '', placeholder: '0.00', size: 9 });
-  const currency = h('select', {}, state.currencies.map((c) => h('option', { value: c, selected: c === typedCur }, c)));
+  const amount = h('input', { type: 'text', inputmode: 'decimal', required: true, value: e ? toInput(e.original_cents ?? e.amount_cents) : '', placeholder: '0.00', size: 9 });
+  const currency = currencySelect(e?.currency || g.currency);
   const date = h('input', { type: 'date', value: e?.date || today() });
   const category = h('select', {}, CATEGORIES.map((c) => h('option', { value: c, selected: c === (e?.category || 'General') }, c)));
   const notes = h('textarea', { rows: 2, placeholder: 'Notes (optional)' }, e?.notes || '');
@@ -362,7 +352,7 @@ async function expenseDialog(d, existing = null) {
   const payer = h('select', {}, ids.map((id) => h('option', { value: id, selected: e ? e.payers[0][0] === id : id === me }, nameIn(id))));
   const payerAmounts = new Map(ids.map((id) => {
     const p = e?.payers.find(([pid]) => pid === id);
-    return [id, h('input', { type: 'text', inputmode: 'decimal', size: 8, value: p ? (typed(p[1]) / 100).toFixed(2) : '' })];
+    return [id, h('input', { type: 'text', inputmode: 'decimal', size: 8, value: p ? toInput(typed(p[1])) : '' })];
   }));
   const multiBox = h('input', { type: 'checkbox', checked: multi });
   const payersArea = h('div');
@@ -371,62 +361,58 @@ async function expenseDialog(d, existing = null) {
   let method = e?.split || def?.method || 'equal';
   const startPeople = e ? new Set(e.shares.map(([pid]) => pid)) : def?.method === 'equal' ? new Set(def.people) : new Set(ids);
   const included = new Map(ids.map((id) => [id, h('input', { type: 'checkbox', checked: startPeople.has(id) })]));
-  const values = new Map(ids.map((id) => {
-    let v = '';
-    if (e && !['equal', 'items'].includes(e.split)) {
-      if (e.split === 'exact') { const sh = e.shares.find(([pid]) => pid === id); v = sh ? (typed(sh[1]) / 100).toFixed(2) : ''; } else v = e.values[id] ?? '';
-    } else if (def?.values) v = def.values[id] != null ? String(def.method === 'exact' ? (def.values[id] / 100).toFixed(2) : def.values[id]) : '';
-    return [id, h('input', { type: 'text', inputmode: 'decimal', size: 7, value: v })];
-  }));
-  // Itemised: rows of name, price and who had it.
-  const items = [];
-  const itemsArea = h('div', { class: 'items' });
-  const addItem = (it = {}) => {
-    const row = {
-      name: h('input', { type: 'text', placeholder: 'Item', value: it.name || '', size: 14 }),
-      price: h('input', { type: 'text', inputmode: 'decimal', placeholder: '0.00', size: 7, value: it.cents ? (it.cents / 100).toFixed(2) : it.amount ? Number(it.amount).toFixed(2) : '' }),
-      people: new Map(ids.map((id) => [id, h('input', { type: 'checkbox', checked: it.people ? it.people.includes(id) : true })])),
-    };
-    for (const el of [row.name, row.price, ...row.people.values()]) el.addEventListener('input', update);
-    items.push(row);
-    renderSplit();
+  // The value typed for each person: their exact amount, percentage or shares.
+  const startValue = (id) => {
+    if (e?.split === 'exact') {
+      const sh = e.shares.find(([pid]) => pid === id);
+      return sh ? toInput(typed(sh[1])) : '';
+    }
+    if (e && e.split !== 'equal' && e.split !== 'items') return e.values[id] ?? '';
+    if (def?.values?.[id] != null) return def.method === 'exact' ? toInput(def.values[id]) : String(def.values[id]);
+    return '';
   };
-  if (e?.items) for (const it of JSON.parse(e.items)) addItemSilently(it);
-  function addItemSilently(it) {
+  const values = new Map(ids.map((id) => [id, h('input', { type: 'text', inputmode: 'decimal', size: 7, value: startValue(id) })]));
+
+  // Itemised: rows of name, price and who had it.
+  const itemRow = ({ name = '', cents = 0, people = ids } = {}) => {
     const row = {
-      name: h('input', { type: 'text', placeholder: 'Item', value: it.name || '', size: 14 }),
-      price: h('input', { type: 'text', inputmode: 'decimal', placeholder: '0.00', size: 7, value: it.cents ? (typed(it.cents) / 100).toFixed(2) : '' }),
-      people: new Map(ids.map((id) => [id, h('input', { type: 'checkbox', checked: it.people.includes(id) })])),
+      name: h('input', { type: 'text', placeholder: 'Item', value: name, size: 14 }),
+      price: h('input', { type: 'text', inputmode: 'decimal', placeholder: '0.00', size: 7, value: cents ? toInput(cents) : '' }),
+      people: new Map(ids.map((id) => [id, h('input', { type: 'checkbox', checked: people.includes(id) })])),
     };
     for (const el of [row.name, row.price, ...row.people.values()]) el.addEventListener('input', update);
-    items.push(row);
-  }
+    return row;
+  };
+  const items = e?.items ? JSON.parse(e.items).map(itemRow) : []; // stored as typed
+  const itemsArea = h('div', { class: 'items' });
   const readItems = () => items.map((r) => ({ name: r.name.value, cents: toCents(r.price.value), people: ids.filter((id) => r.people.get(id).checked) })).filter((it) => it.name || it.cents);
 
   const tabs = h('div', { class: 'segmented', role: 'group' });
   const splitArea = h('div');
   const preview = h('p', { class: 'small preview' });
   const saveDefault = h('input', { type: 'checkbox' });
+  const saveDefaultLabel = h('label', { class: 'check small muted' }, saveDefault, 'Make this the group’s default split');
 
   // Receipt: attach a photo or PDF, or scan a photo to fill the form.
   let receiptFile = null;
   let removeReceipt = false;
   const fileInput = h('input', { type: 'file', accept: 'image/*,application/pdf', hidden: true });
+  const scanInput = h('input', { type: 'file', accept: 'image/*', hidden: true });
   const receiptInfo = h('span', { class: 'small muted' });
-  const scanBtn = h('button', { type: 'button', class: 'small', onclick: () => scanReceipt() }, 'Scan receipt');
+  const scanBtn = h('button', { type: 'button', class: 'small', onclick: () => scanInput.click() }, 'Scan receipt');
   const showReceipt = () => receiptInfo.replaceChildren(
     receiptFile ? `📎 ${receiptFile.name}` : e?.receipt_key && !removeReceipt ? h('a', { href: `/api/expenses/${e.id}/receipt`, target: '_blank', rel: 'noopener' }, '🧾 View receipt') : 'No receipt',
     (receiptFile || (e?.receipt_key && !removeReceipt)) ? h('button', { type: 'button', class: 'link small danger', onclick: () => { receiptFile = null; removeReceipt = !!e?.receipt_key; showReceipt(); } }, 'Remove') : null);
-  fileInput.addEventListener('change', () => { receiptFile = fileInput.files[0] || null; removeReceipt = false; showReceipt(); });
-  async function scanReceipt() {
-    if (!receiptFile || !receiptFile.type.startsWith('image/')) {
-      fileInput.click();
-      fileInput.addEventListener('change', () => receiptFile?.type.startsWith('image/') && scanReceipt(), { once: true });
-      return;
-    }
+  const attach = (file) => { receiptFile = file || null; removeReceipt = false; showReceipt(); };
+  fileInput.addEventListener('change', () => attach(fileInput.files[0]));
+  // A scanned photo fills in the form and is kept as the receipt.
+  scanInput.addEventListener('change', async () => {
+    const file = scanInput.files[0];
+    if (!file) return;
+    attach(file);
     scanBtn.disabled = true;
     scanBtn.textContent = 'Reading…';
-    const r = await run(() => upload('POST', '/api/scan', receiptFile));
+    const r = await run(() => upload('POST', '/api/scan', file));
     scanBtn.disabled = false;
     scanBtn.textContent = 'Scan receipt';
     if (!r) return;
@@ -434,14 +420,13 @@ async function expenseDialog(d, existing = null) {
     if (r.total) amount.value = r.total.toFixed(2);
     if (r.date) date.value = r.date;
     if (r.currency && state.currencies.includes(r.currency)) currency.value = r.currency;
-    if (r.items?.length) {
-      items.length = 0;
-      for (const it of r.items) addItemSilently({ name: it.name, cents: Math.round(it.amount * 100), people: ids });
+    if (r.items.length) {
+      items.splice(0, items.length, ...r.items.map((it) => itemRow({ name: it.name, cents: Math.round(it.amount * 100) })));
       method = 'items';
     }
     renderSplit();
-    toast(`Read the receipt${r.items?.length ? ` (${r.items.length} items)` : ''}: check it before saving`);
-  }
+    toast(`Read the receipt${r.items.length ? ` (${r.items.length} items)` : ''}: check it before saving`);
+  });
 
   const readPayers = () => {
     const total = toCents(amount.value);
@@ -485,7 +470,11 @@ async function expenseDialog(d, existing = null) {
   };
   function renderSplit() {
     tabs.replaceChildren(...[['equal', 'Equally'], ['exact', 'Exact amounts'], ['percent', 'Percentages'], ['shares', 'Shares'], ['items', 'Items']].map(([m, label]) =>
-      h('button', { type: 'button', class: m === method ? 'active' : '', onclick: () => { method = m; if (m === 'items' && !items.length) addItem(); else renderSplit(); } }, label)));
+      h('button', { type: 'button', class: m === method ? 'active' : '', onclick: () => {
+        method = m;
+        if (m === 'items' && !items.length) items.push(itemRow());
+        renderSplit();
+      } }, label)));
     const unit = { exact: currency.value, percent: '%', shares: 'shares' }[method];
     if (method === 'items') {
       itemsArea.replaceChildren(
@@ -493,7 +482,7 @@ async function expenseDialog(d, existing = null) {
           r.name, r.price,
           h('span', { class: 'chips' }, ids.map((id) => h('label', { class: 'chip' }, r.people.get(id), nameIn(id)))),
           h('button', { type: 'button', class: 'link small danger', onclick: () => { items.splice(i, 1); renderSplit(); } }, '✕'))),
-        h('button', { type: 'button', class: 'link small', onclick: () => addItem() }, '+ Add item'),
+        h('button', { type: 'button', class: 'link small', onclick: () => { items.push(itemRow()); renderSplit(); } }, '+ Add item'),
         h('p', { class: 'muted small' }, 'Anything the total adds on top of the items (tax, tip, service) is shared in proportion to what each person had.'));
       splitArea.replaceChildren(itemsArea);
     } else {
@@ -501,7 +490,7 @@ async function expenseDialog(d, existing = null) {
         ? h('div', { class: 'rows' }, ids.map((id) => h('label', { class: 'check' }, included.get(id), nameIn(id))))
         : h('div', { class: 'rows' }, ids.map((id) => h('label', { class: 'row-input' }, h('span', {}, nameIn(id)), values.get(id), h('span', { class: 'muted small' }, unit)))));
     }
-    saveDefault.parentElement && (saveDefault.parentElement.hidden = method === 'items');
+    saveDefaultLabel.hidden = method === 'items';
     update();
   }
   for (const el of [amount, currency, payer, ...payerAmounts.values(), ...values.values(), ...included.values()]) el.addEventListener('input', update);
@@ -517,9 +506,8 @@ async function expenseDialog(d, existing = null) {
       h('label', { class: 'field' }, 'Date', date), h('label', { class: 'field' }, 'Category', category)),
     convertNote,
     h('fieldset', {}, h('legend', {}, 'Who paid'), payersArea, h('label', { class: 'check small' }, multiBox, 'More than one person paid')),
-    h('fieldset', {}, h('legend', {}, 'Split'), tabs, splitArea, preview,
-      h('label', { class: 'check small muted', hidden: method === 'items' }, saveDefault, 'Make this the group’s default split')),
-    h('div', { class: 'form-row' }, h('label', { class: 'field' }, 'Repeat', repeat), h('div', { class: 'field' }, 'Receipt', h('div', {}, receiptInfo, ' ', h('button', { type: 'button', class: 'link small', onclick: () => fileInput.click() }, 'Attach…'), fileInput))),
+    h('fieldset', {}, h('legend', {}, 'Split'), tabs, splitArea, preview, saveDefaultLabel),
+    h('div', { class: 'form-row' }, h('label', { class: 'field' }, 'Repeat', repeat), h('div', { class: 'field' }, 'Receipt', h('div', {}, receiptInfo, ' ', h('button', { type: 'button', class: 'link small', onclick: () => fileInput.click() }, 'Attach…'), fileInput, scanInput))),
     notes,
   ], [['save', e ? 'Save' : 'Add', 'primary'], ...(e ? [['delete', 'Delete', 'danger']] : []), ['cancel', 'Cancel']], { wide: true, onSave: async () => {
     const body = {
@@ -550,11 +538,14 @@ async function paymentDialog(d, suggestion = null, existing = null) {
   const g = d.group;
   const me = state.me.person_id;
   const ids = d.members.map((m) => m.id);
-  const nameIn = (pid) => (pid === me ? 'You' : d.members.find((m) => m.id === pid)?.name ?? '?');
-  const s = existing ? { from: existing.payers[0][0], to: existing.shares[0][0], amount: existing.amount_cents } : suggestion || { from: me, to: d.debts.find((x) => x.from === me)?.to ?? ids.find((id) => id !== me), amount: d.debts.find((x) => x.from === me)?.amount || 0 };
+  const nameIn = namer(d.members);
+  // Start from the payment being edited, the suggestion, or what I owe.
+  const myDebt = d.debts.find((x) => x.from === me);
+  const s = existing ? { from: existing.payers[0][0], to: existing.shares[0][0], amount: existing.amount_cents }
+    : suggestion || { from: me, to: myDebt?.to ?? ids.find((id) => id !== me), amount: myDebt?.amount || 0 };
   const from = h('select', {}, ids.map((id) => h('option', { value: id, selected: id === s.from }, nameIn(id))));
   const to = h('select', {}, ids.map((id) => h('option', { value: id, selected: id === s.to }, nameIn(id))));
-  const amount = h('input', { type: 'text', inputmode: 'decimal', value: s.amount ? (s.amount / 100).toFixed(2) : '', size: 9 });
+  const amount = h('input', { type: 'text', inputmode: 'decimal', value: s.amount ? toInput(s.amount) : '', size: 9 });
   const date = h('input', { type: 'date', value: existing?.date || today() });
   const choice = await dialog(existing ? 'Edit payment' : 'Record a payment', [
     h('div', { class: 'form-row' }, h('label', { class: 'field' }, 'From', from), h('span', { class: 'arrow' }, '→'), h('label', { class: 'field' }, 'To', to)),
@@ -585,7 +576,6 @@ async function searchPage(params) {
   q.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') go(); });
   const any = ['q', 'from', 'to', 'category'].some((k) => params.get(k));
   const r = any ? await api('GET', `/api/search?${params}`) : null;
-  const me = state.me.person_id;
   mount(
     h('h1', {}, 'Search'),
     h('div', { class: 'card' }, h('div', { class: 'form-row' }, h('label', { class: 'field grow' }, 'Text', q), h('label', { class: 'field' }, 'From', from), h('label', { class: 'field' }, 'To', to), h('label', { class: 'field' }, 'Category', cat), h('button', { class: 'primary', onclick: go }, 'Search'))),
@@ -636,7 +626,7 @@ async function peoplePage() {
     h('div', { class: 'card' },
       h('h2', {}, 'You'),
       h('div', { class: 'form-row' },
-        h('label', { class: 'field' }, 'Home currency (for totals across groups)', h('select', { onchange: (ev) => run(async () => { await api('PUT', '/api/me', { home_currency: ev.target.value }); toast('Saved'); }) }, state.currencies.map((c) => h('option', { value: c, selected: c === state.me.home_currency }, c)))),
+        h('label', { class: 'field' }, 'Home currency (for totals across groups)', currencySelect(state.me.home_currency, { onchange: (ev) => run(async () => { await api('PUT', '/api/me', { home_currency: ev.target.value }); toast('Saved'); }) })),
         h('a', { class: 'button', href: '/api/export.json', download: '' }, 'Download all my data (JSON)'))),
     keys && keysCard(keys.keys),
     h('div', { class: 'card' },

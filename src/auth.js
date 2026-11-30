@@ -69,12 +69,10 @@ export function owners(env) {
 
 const nameFrom = (email) => email.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 
-// The person making the request, or null if they may not come in. Allowed:
-// owners and the emails in the logins table. Each login gets a person (to
-// be put in groups) the first time it is seen.
+// The login making the request (see loginFor), or null.
 export async function identify(request, env) {
   const url = new URL(request.url);
-  let email = null;
+  let email;
   // Local development only: `wrangler dev` reads DEV_EMAIL from .dev.vars. The
   // hostname check keeps this from ever applying on the real domain.
   if (env.DEV_EMAIL && (url.hostname === 'localhost' || url.hostname === '127.0.0.1')) {
@@ -93,9 +91,9 @@ export async function identify(request, env) {
   return loginFor(env, email);
 }
 
-// The login for an email (and its person, made the first time), or null if
-// it may not come in: owners and the emails on the list. Browser logins
-// (identify) and API keys (keys.js) both go through here.
+// The login for an email, or null if it may not come in. Allowed: owners and
+// the emails on the list. Each login gets a person (to be put in groups) the
+// first time it is seen. Browser logins and API keys both come through here.
 export async function loginFor(env, rawEmail) {
   const email = String(rawEmail).trim().toLowerCase();
   const owner = owners(env).includes(email);

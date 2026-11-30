@@ -10,7 +10,7 @@
 
 import { identifyKey } from './keys.js';
 import {
-  HttpError, createExpense, deleteExpense, expensesOf, groupFor, members, myGroups, restoreExpense, settle, updateExpense,
+  HttpError, asTyped, createExpense, deleteExpense, expensesOf, groupFor, members, myGroups, restoreExpense, settle, today, updateExpense,
 } from './core.js';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -65,7 +65,6 @@ const cents = (v, what) => {
   if (typeof n !== 'number' || !Number.isFinite(n)) throw new HttpError(400, `${what} must be a number`);
   return Math.round(n * 100);
 };
-const today = () => new Date().toISOString().slice(0, 10);
 
 // ---------- views ----------
 
@@ -73,7 +72,7 @@ function nameMap(mem, me) {
   return Object.fromEntries(mem.map((m) => [m.id, m.id === me.person_id ? `${m.name} (me)` : m.name]));
 }
 
-function compactExpense(e, names, cur) {
+function compactExpense(e, names) {
   const o = { id: e.id, date: e.date, desc: e.is_payment ? 'Payment' : e.description, amount: units(e.amount_cents) };
   if (e.currency) o.original = `${units(e.original_cents)} ${e.currency}`;
   if (e.is_payment) {
@@ -106,45 +105,43 @@ async function balancesOf(db, me, g) {
   };
 }
 
-// An expense as the API takes it, from the tool's friendlier input.
-function toBody(input, mem, me, defaults = {}) {
-  const b = { ...defaults };
-  if (input.description != null) b.description = input.description;
+// An expense as the API takes it, from a tool's input. When editing, current
+// is the expense as it was typed (asTyped): what isn't given stays as it is.
+function toBody(input, mem, me, current = null) {
+  const who = (name) => personIn(mem, me, name).id;
+  const b = current ? { ...current } : { date: today() };
+  for (const k of ['description', 'date', 'category', 'notes']) if (input[k] != null) b[k] = input[k];
   if (input.amount != null) b.amount_cents = cents(input.amount, 'amount');
   if (input.currency != null) b.currency = String(input.currency).toUpperCase();
-  if (input.date != null) b.date = input.date;
-  if (input.category != null) b.category = input.category;
-  if (input.notes != null) b.notes = input.notes;
   if (input.ref != null) b.ref = String(input.ref);
   if (input.repeat !== undefined) b.repeat = input.repeat || null;
-  const amount = b.amount_cents;
-  if (input.payers != null) {
-    b.payers = input.payers.map((p) => ({ id: personIn(mem, me, p.name ?? p.person).id, cents: cents(p.amount, `what ${p.name} paid`) }));
-  } else if (input.paid_by != null || !b.payers) {
-    b.payers = [{ id: personIn(mem, me, input.paid_by ?? 'me').id, cents: amount }];
-  } else if (b.payers.length === 1 && input.amount != null) {
-    b.payers = [{ id: b.payers[0].id, cents: amount }];
-  }
-  if (input.items != null) {
-    // Itemised: each item shared by who had it; extras on top in proportion.
+
+  // Who paid: several people, someone named, or me. A single payer of an
+  // edited expense pays its new amount.
+  if (input.payers) b.payers = input.payers.map((p) => ({ id: who(p.name), cents: cents(p.amount, `what ${p.name} paid`) }));
+  else if (input.paid_by != null || !current) b.payers = [{ id: who(input.paid_by ?? 'me'), cents: b.amount_cents }];
+  else if (b.payers.length === 1) b.payers = [{ id: b.payers[0].id, cents: b.amount_cents }];
+
+  if (input.items) {
     b.split = 'items';
-    b.items = input.items.map((it) => ({ name: String(it.name ?? ''), cents: cents(it.amount, `the price of ${it.name}`), people: (it.people ?? mem.map((m) => m.name)).map((n) => personIn(mem, me, n).id) }));
-    delete b.shares;
+    b.items = input.items.map((it) => ({
+      name: String(it.name ?? ''),
+      cents: cents(it.amount, `the price of ${it.name}`),
+      people: (it.people ?? mem.map((m) => m.name)).map(who),
+    }));
     return b;
   }
-  const split = input.split ?? (b.split === 'items' ? 'equal' : b.split) ?? 'equal';
-  if (input.split != null || input.between != null || input.values != null || !b.shares) {
-    b.split = split;
-    if (split === 'equal') {
-      // Who shares it: those named; else, when editing an equal split, the
-      // same people as before; else everyone in the group.
-      const keep = input.split == null && defaults.split === 'equal' && defaults.shares;
-      const who = input.between ? input.between.map((n) => personIn(mem, me, n)) : keep ? defaults.shares.map((x) => ({ id: x.id })) : mem;
-      b.shares = who.map((m) => ({ id: m.id }));
-    } else {
-      if (!input.values || typeof input.values !== 'object') throw new HttpError(400, `give values for a ${split} split, e.g. {"Sam": 2, "me": 1}`);
-      b.shares = Object.entries(input.values).map(([n, v]) => ({ id: personIn(mem, me, n).id, value: split === 'exact' ? cents(v, `${n}'s amount`) : Number(v) }));
-    }
+  if (current && input.split == null && input.between == null && input.values == null) return b;
+
+  b.split = input.split ?? (current && current.split !== 'items' ? current.split : 'equal');
+  delete b.items;
+  if (b.split === 'equal') {
+    // Those named; else, editing an equal split, the same people; else everyone.
+    const same = current?.split === 'equal' && !input.between;
+    b.shares = input.between ? input.between.map((n) => ({ id: who(n) })) : same ? current.shares.map((x) => ({ id: x.id })) : mem.map((m) => ({ id: m.id }));
+  } else {
+    if (!input.values || typeof input.values !== 'object') throw new HttpError(400, `give values for a ${b.split} split, e.g. {"Sam": 2, "me": 1}`);
+    b.shares = Object.entries(input.values).map(([n, v]) => ({ id: who(n), value: b.split === 'exact' ? cents(v, `${n}'s amount`) : Number(v) }));
   }
   return b;
 }
@@ -200,7 +197,7 @@ const TOOLS = [
         ...view,
         total_spent: units(spent.reduce((t, e) => t + e.amount_cents, 0)),
         expenses: ex.length,
-        recent: ex.slice(0, Math.min(100, Math.max(0, a.recent ?? 10))).map((e) => compactExpense(e, names, g.currency)),
+        recent: ex.slice(0, Math.min(100, Math.max(0, a.recent ?? 10))).map((e) => compactExpense(e, names)),
       };
     },
   },
@@ -233,7 +230,7 @@ const TOOLS = [
         && (pid == null || e.payers.some(([id]) => id === pid) || e.shares.some(([id]) => id === pid)))
         .sort((x, y) => (x.date < y.date ? 1 : x.date > y.date ? -1 : y.id - x.id));
       const limit = Math.min(200, Math.max(1, a.limit ?? 30));
-      return { group: g.name, currency: g.currency, found: hits.length, expenses: hits.slice(0, limit).map((e) => compactExpense(e, names, g.currency)) };
+      return { group: g.name, currency: g.currency, found: hits.length, expenses: hits.slice(0, limit).map((e) => compactExpense(e, names)) };
     },
   },
   {
@@ -257,7 +254,7 @@ const TOOLS = [
       const failed = [];
       for (const [i, input] of a.expenses.entries()) {
         try {
-          const r = await createExpense(db, me, g, toBody(input, mem, me, { date: today() }));
+          const r = await createExpense(db, me, g, toBody(input, mem, me));
           if (r.duplicate) skipped.push({ index: i, ref: input.ref, id: r.id });
           else added.push({ index: i, id: r.id, desc: input.description, amount: units(r.amount_cents) });
         } catch (err) {
@@ -296,24 +293,16 @@ const TOOLS = [
       if (!e) throw new HttpError(404, `no expense ${a.id}`);
       const g = await groupFor(db, me, e.group_id);
       const mem = await members(db, g.id);
-      const cur = [...await expensesOf(db, g.id)].find((x) => x.id === Number(a.id));
+      const cur = (await expensesOf(db, g.id)).find((x) => x.id === Number(a.id));
       if (!cur) throw new HttpError(400, 'it is deleted; restore it first');
-      // What's there now, as the API takes it; then the changes on top.
-      const typed = (c) => (cur.currency ? Math.round((c * cur.original_cents) / cur.amount_cents) : c);
-      const defaults = {
-        description: cur.description, amount_cents: cur.original_cents ?? cur.amount_cents, currency: cur.currency || g.currency, date: cur.date,
-        category: cur.category, notes: cur.notes, split: cur.split, is_payment: !!cur.is_payment,
-        payers: cur.payers.map(([id, c]) => ({ id, cents: typed(c) })),
-        shares: cur.shares.map(([id, c]) => ({ id, value: cur.split === 'exact' ? typed(c) : cur.values[id] })),
-      };
-      const changesShares = ['split', 'between', 'values'].some((k) => a[k] != null);
-      const b = toBody(a, mem, me, defaults);
-      if (!changesShares && a.amount != null && cur.split === 'exact') throw new HttpError(400, 'it is split by exact amounts: give values with the new amount');
+      const changesSplit = ['split', 'between', 'values', 'items'].some((k) => a[k] != null);
+      if (a.amount != null && !changesSplit && cur.split === 'exact' && !cur.is_payment) throw new HttpError(400, 'it is split by exact amounts: give values with the new amount');
+      const b = toBody(a, mem, me, asTyped(cur, g));
       if (cur.is_payment) b.shares = [{ id: cur.shares[0][0], value: b.amount_cents }];
       await updateExpense(db, me, a.id, b);
       const { names, view } = await balancesOf(db, me, g);
       const after = (await expensesOf(db, g.id)).find((x) => x.id === Number(a.id));
-      return { updated: compactExpense(after, names, g.currency), ...view };
+      return { updated: compactExpense(after, names), ...view };
     },
   },
   {

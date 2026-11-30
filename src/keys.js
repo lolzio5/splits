@@ -22,10 +22,8 @@ export async function identifyKey(env, key) {
   if (!row) return null;
   const me = await loginFor(env, row.email);
   if (!me) return null;
-  // Last used, to the minute (so most calls don't write).
-  const now = new Date().toISOString().slice(0, 16);
-  if (!row.last_used_at || row.last_used_at.slice(0, 16) !== now.replace('T', ' ')) {
-    await env.DB.prepare("UPDATE api_keys SET last_used_at = strftime('%Y-%m-%d %H:%M', 'now') WHERE id = ?").bind(row.id).run();
-  }
+  // Last used, to the minute, so a burst of calls writes once.
+  const minute = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  if (row.last_used_at !== minute) await env.DB.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').bind(minute, row.id).run();
   return { ...me, key_id: row.id };
 }
