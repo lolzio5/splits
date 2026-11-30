@@ -139,3 +139,6 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .75rem; }
   .who { display: none; }
   .list.expenses .date { width: auto; }
 }
+.snippet { margin: .5rem 0; }
+.snippet-head { display: flex; justify-content: space-between; align-items: center; }
+.snippet pre { margin: .2rem 0 0; padding: .5rem .6rem; background: var(--surface-2); border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: .8rem; }

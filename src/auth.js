@@ -90,7 +90,14 @@ export async function identify(request, env) {
       return null;
     }
   }
-  email = String(email).trim().toLowerCase();
+  return loginFor(env, email);
+}
+
+// The login for an email (and its person, made the first time), or null if
+// it may not come in: owners and the emails on the list. Browser logins
+// (identify) and API keys (keys.js) both go through here.
+export async function loginFor(env, rawEmail) {
+  const email = String(rawEmail).trim().toLowerCase();
   const owner = owners(env).includes(email);
   const db = env.DB;
   let login = await db.prepare('SELECT l.email, l.person_id, p.name FROM logins l LEFT JOIN people p ON p.id = l.person_id WHERE l.email = ?').bind(email).first();

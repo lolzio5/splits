@@ -427,7 +427,10 @@ async function paymentDialog(d, suggestion = null, existing = null) {
 
 async function peoplePage() {
   await loadInit();
-  const logins = state.me.owner ? await run(() => api('GET', '/api/logins')) : null;
+  const [logins, keys] = await Promise.all([
+    state.me.owner ? run(() => api('GET', '/api/logins')) : null,
+    run(() => api('GET', '/api/keys')),
+  ]);
   const email = h('input', { type: 'email', placeholder: 'friend@example.com', size: 28 });
   const lname = h('input', { type: 'text', placeholder: 'Their name', size: 16 });
   const nameOnly = state.people.filter((p) => !p.email);
@@ -454,6 +457,7 @@ async function peoplePage() {
           route();
         }) }, 'Add')),
       logins.access && h('button', { class: 'link small', onclick: () => run(async () => { const r = await api('POST', '/api/logins/sync'); toast(r.synced ? 'Access login is up to date' : `Couldn’t update Access: ${r.reason}`, !r.synced); }) }, 'Update the Access login now')),
+    keys && keysCard(keys.keys),
     h('div', { class: 'card' },
       h('h2', {}, 'Everyone'),
       h('p', { class: 'muted small' }, 'Rename anyone; the new name shows in every group.'),
@@ -464,6 +468,38 @@ async function peoplePage() {
           if (n && n.trim() && n !== p.name) run(async () => { await api('PUT', `/api/people/${p.id}`, { name: n }); toast('Renamed'); route(); });
         } }, 'Rename'))))),
   );
+}
+
+// ---------- API keys ----------
+
+// Keys let an assistant (Claude, or any MCP client) read and update your
+// groups as you, through the MCP endpoint at /mcp.
+function keysCard(keys) {
+  const label = h('input', { type: 'text', placeholder: 'e.g. Claude on my laptop', size: 24 });
+  return h('div', { class: 'card' },
+    h('h2', {}, 'API keys for assistants'),
+    h('p', { class: 'muted small' }, 'Connect Claude or another MCP app to add expenses and check balances for you. A key acts as you: it sees your groups and can change them, nothing else. It stops working if you revoke it or your email is removed.'),
+    keys.length ? h('ul', { class: 'list' }, keys.map((k) => h('li', {},
+      h('span', { class: 'grow' }, h('strong', {}, k.label), h('span', { class: 'muted small' }, ` · ${k.prefix}… · made ${shortDate(k.created_at.slice(0, 10))}${k.last_used_at ? ` · last used ${shortDate(k.last_used_at.slice(0, 10))}` : ' · not used yet'}`)),
+      h('button', { class: 'link small danger', onclick: () => confirm(`Revoke “${k.label}”? Anything using it stops working.`) && run(async () => { await api('DELETE', `/api/keys/${k.id}`); toast('Revoked'); route(); }) }, 'Revoke'))))
+      : h('p', { class: 'muted' }, 'No keys yet.'),
+    h('div', { class: 'form-row' }, h('label', { class: 'field' }, 'Name it', label),
+      h('button', { class: 'primary', onclick: () => run(async () => { const r = await api('POST', '/api/keys', { label: label.value }); await showKey(r); route(); }) }, 'Create key')));
+}
+
+async function showKey({ key, label }) {
+  const url = `${location.origin}/mcp`;
+  const block = (title, text) => h('div', { class: 'snippet' },
+    h('div', { class: 'snippet-head' }, h('span', { class: 'small muted' }, title),
+      h('button', { type: 'button', class: 'link small', onclick: () => navigator.clipboard.writeText(text).then(() => toast('Copied')) }, 'Copy')),
+    h('pre', {}, text));
+  await dialog(`Key “${label}”`, [
+    h('p', { class: 'small' }, h('strong', {}, 'Copy it now: it won’t be shown again.')),
+    block('Key', key),
+    block('Claude Code', `claude mcp add --transport http splits ${url} --header "Authorization: Bearer ${key}"`),
+    block('Claude Desktop and other MCP apps (JSON config)', JSON.stringify({ mcpServers: { splits: { type: 'http', url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2)),
+    block('Apps that only take a URL (keep it private: the key is in it)', `${url}/${key}`),
+  ], [['close', 'Done', 'primary']], { wide: true });
 }
 
 // ---------- routing ----------
