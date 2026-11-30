@@ -15,6 +15,30 @@ tier, behind a login only the emails you choose can pass.
 Runs on Workers, D1, R2, Workers AI and Zero Trust Access, all within their
 free tiers for a group of friends.
 
+## Compared with Splitwise
+
+| Feature | Splitwise | Splitwise Pro | Splits |
+| --- | --- | --- | --- |
+| Groups, balances, simplified debts | ✓ | ✓ | ✓ |
+| Equal, exact, percentage and share splits | ✓ | ✓ | ✓ |
+| Recurring expenses | ✓ | ✓ | ✓ |
+| CSV export | ✓ | ✓ | ✓ |
+| Unlimited expenses, no ads | Limited, ads | ✓ | ✓ |
+| Currency conversion | | ✓ | ✓ |
+| Receipt photos and scanning | | ✓ | ✓ |
+| Itemised bills | | ✓ | ✓ |
+| Charts | | ✓ | ✓ |
+| Search | | ✓ | ✓ |
+| Default splits | | ✓ | ✓ |
+| JSON backup | | ✓ | ✓ |
+| Bank transaction import (US) | | ✓ | |
+| Mobile apps, notifications | ✓ | ✓ | Web only |
+| Self-hosted, your data, open source | | | ✓ |
+| MCP server for AI assistants | | | ✓ |
+| Price | Free | Paid | Free |
+
+Splitwise columns as of late 2026; check their site for current details.
+
 ## Set up
 
 Needs a Cloudflare account, a domain on it and Node.js 20+.
